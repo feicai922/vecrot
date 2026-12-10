@@ -15,7 +15,7 @@ git clone https://github.com/feicai922/vecrot.git
 Set-Location .\vecrot
 ```
 
-从 [百度网盘下载 models.zip](https://pan.baidu.com/s/1e6lr0Fk2Ud4lWQYXK58ecA?pwd=c83w)（提取码 `c83w`），
+从 [百度网盘下载 models.zip](https://pan.baidu.com/s/1xzVGNH7Jvot3Vp-BapCHYw?pwd=7pqk)（提取码 `7pqk`），
 解压后放到仓库里的 `vecrot/models/`：
 
 ```text
