@@ -363,10 +363,16 @@ def build_vectorizer(profile: str, options: dict | None = None) -> VectorizerBac
     profile = (profile or "").strip()
     if profile in ("vecrot", "scalecond_verified", "vectorllm"):
         return VecrotBackend(options)
+    if profile in ("distilled", "student", "distilled_student"):
+        # Non-autoregressive 4.64M student: ~9500x faster decode than the 596M
+        # teacher, at a cost of 0.0136 mAP on the full GZDA test split.
+        from .distilled_backend import DistilledStudentBackend
+        return DistilledStudentBackend(options)
     if profile in ("null", "none"):
         return NullVectorizer()
     raise VectorizeNotAvailable("VECTOR_PROFILE_UNKNOWN",
-                               f"未知 vector_profile：{profile!r}（可选 vecrot / null）")
+                               f"未知 vector_profile：{profile!r}"
+                               "（可选 vecrot / distilled / null）")
 
 
 class NullVectorizer:
