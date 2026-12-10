@@ -172,22 +172,52 @@ class DistilledStudentBackend:
         }
 
     def _build_vision_tower(self, dev: str):
-        """Load the RADIO tower via the plugin's own vectorllm package.
+        """Load the RADIO tower, preferring a vision-only export when present.
 
-        The student never touches the language model or the projector, so this
-        only needs ``vision_model``. Loading the full ``build_model`` is the
-        simplest correct path; a vision-only export would save ~1.2GB of weights
-        but needs a separate export step, so it is not required here.
+        ``<radio_dir>/vision_tower.safetensors`` (produced by
+        ``deployment/export_vision_tower.py``) holds only the 320M vision tower:
+        640MB instead of the full 1.8GB checkpoint, because the student never
+        touches the 596M language model or the projector. When it is absent we
+        fall back to loading the full model and keeping ``vision_model``.
         """
         import torch
+
+        export = os.path.join(self.radio_dir, "vision_tower.safetensors")
+        if os.path.isfile(export):
+            from safetensors.torch import load_file
+
+            from vectorllm.modeling import HFRADIOModel, HFRADIOConfig
+            import json
+
+            with open(os.path.join(self.radio_dir, "vision_config.json"),
+                      encoding="utf-8") as f:
+                vcfg = json.load(f)
+            tower = HFRADIOModel(HFRADIOConfig(**vcfg))
+            sd = load_file(export)
+            # The export keeps the checkpoint's ``vision_model.`` prefix, but
+            # HFRADIOModel is the submodule itself and expects bare keys.
+            prefix = "vision_model."
+            if any(k.startswith(prefix) for k in sd):
+                sd = {(k[len(prefix):] if k.startswith(prefix) else k): v
+                      for k, v in sd.items()}
+            missing, unexpected = tower.load_state_dict(sd, strict=False)
+            if missing or unexpected:
+                raise VectorizeNotAvailable(
+                    "VECTOR_RADIO_EXPORT_MISMATCH",
+                    f"视觉塔导出与结构不匹配：missing={len(missing)} "
+                    f"unexpected={len(unexpected)}；请重新导出")
+            tower = tower.to(dev).to(torch.bfloat16).eval()
+            for p in tower.parameters():
+                p.requires_grad_(False)
+            return tower
 
         try:
             from vectorllm.hub import build_model
         except ImportError as exc:
             raise VectorizeNotAvailable(
                 "VECTOR_RADIO_LOADER_MISSING",
-                "无法 import vectorllm.hub.build_model；蒸馏后端需要插件自带的 "
-                "vecrot/lib/vectorllm 可导入") from exc
+                "既没有 vision_tower.safetensors，也无法 import "
+                "vectorllm.hub.build_model") from exc
         model = build_model(self.radio_dir, torch.bfloat16, dev)
         model.eval()
         for p in model.parameters():
