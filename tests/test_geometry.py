@@ -187,3 +187,78 @@ def test_hbb_to_obb_no_forced_swap():
     x1, y1, x2, y2 = bgeo.aabb_of(corners)
     assert abs(x1 - 0.0) < 1e-9 and abs(y1 - 0.0) < 1e-9
     assert abs(x2 - 10.0) < 1e-9 and abs(y2 - 4.0) < 1e-9
+
+
+# ------------------------------------------------ 轮廓质量诊断（只读，不改输出）
+
+
+def test_diagnose_rectangle_covers_box():
+    """规整矩形轮廓应判为高覆盖率、无凹角、无告警。"""
+    from backend.geo.quality import diagnose_against_box
+    from shapely.geometry import Polygon
+
+    box = [(0, 0), (100, 0), (100, 100), (0, 100)]
+    got = diagnose_against_box(Polygon([(2, 2), (98, 2), (98, 98), (2, 98)]), box)
+    assert got["coverage"] > 0.9
+    assert got["concave_vertices"] == 0
+    assert got["flags"] == []
+
+
+def test_diagnose_flags_diamond():
+    """菱形内接于方框时覆盖率偏低 —— 这是「菱形盖不住建筑」的量化特征。"""
+    from backend.geo.quality import diagnose_against_box
+    from shapely.geometry import Polygon
+
+    box = [(0, 0), (100, 0), (100, 100), (0, 100)]
+    got = diagnose_against_box(Polygon([(50, 5), (95, 50), (50, 95), (5, 50)]), box)
+    assert got["coverage"] < 0.5          # 菱形只占方框一半
+    assert "low_coverage" in got["flags"]
+
+
+def test_diagnose_counts_concave_vertices():
+    """凹多边形要能数出凹角数（L 形 1 个，星形多个）。"""
+    from backend.geo.quality import diagnose_against_box
+    from shapely.geometry import Polygon
+
+    box = [(0, 0), (100, 0), (100, 100), (0, 100)]
+    ell = diagnose_against_box(
+        Polygon([(10, 10), (90, 10), (90, 45), (45, 45), (45, 90), (10, 90)]), box)
+    assert ell["concave_vertices"] == 1
+    assert "concave" in ell["flags"]
+    # 凸矩形不能误报
+    rect = diagnose_against_box(
+        Polygon([(10, 10), (90, 10), (90, 90), (10, 90)]), box)
+    assert rect["concave_vertices"] == 0
+
+
+def test_diagnose_flags_tiny_polygon():
+    """轮廓明显小于检测框要标 low_coverage（覆盖率低）。"""
+    from backend.geo.quality import diagnose_against_box
+    from shapely.geometry import Polygon
+
+    box = [(0, 0), (100, 0), (100, 100), (0, 100)]
+    got = diagnose_against_box(Polygon([(40, 40), (60, 40), (60, 60), (40, 60)]), box)
+    assert got["coverage"] < 0.1
+    assert "low_coverage" in got["flags"]
+
+
+def test_diagnose_spill_outside_box():
+    """轮廓远大于检测框（把邻居框进来）要标 spill_outside_box。"""
+    from backend.geo.quality import diagnose_against_box
+    from shapely.geometry import Polygon
+
+    box = [(0, 0), (100, 0), (100, 100), (0, 100)]
+    got = diagnose_against_box(
+        Polygon([(-50, -50), (150, -50), (150, 150), (-50, 150)]), box)
+    assert got["area_ratio"] > 1.6
+    assert "spill_outside_box" in got["flags"]
+
+
+def test_diagnose_is_readonly_and_never_raises():
+    """诊断绝不能让作业失败：空几何 / 退化框只标记，不抛异常。"""
+    from backend.geo.quality import diagnose_against_box
+
+    got = diagnose_against_box(None, [(0, 0), (1, 0), (1, 1), (0, 1)])
+    assert "empty_polygon" in got["flags"]
+    got2 = diagnose_against_box(None, [(0, 0), (0, 0), (0, 0), (0, 0)])
+    assert got2["flags"], "退化输入必须给出标记而不是异常"

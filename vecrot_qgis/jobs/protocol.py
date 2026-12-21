@@ -63,6 +63,6 @@ def _decode_line(raw: bytes) -> dict | None:
 
 
 #: UI 认识的事件名；未识别的只记录兼容性信息，不猜语义。
-KNOWN_EVENTS = frozenset({"ready", "stage_started", "progress", "warning",
+KNOWN_EVENTS = frozenset({"ready", "preload", "stage_started", "progress", "warning",
                           "preview_ready", "stage_finished", "completed",
                           "failed", "cancelled"})

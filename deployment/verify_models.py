@@ -29,42 +29,42 @@ sys.path.insert(0, REPO)
 from backend.contracts import model_registry as mr   # noqa: E402
 
 #: 单个权重文件的最小体积：小于它多半是没下完或下成了网页
-MIN_WEIGHT_BYTES = 200 * 1024 * 1024
+MIN_WEIGHT_BYTES = 100 * 1024 * 1024
 
 #: 轮廓链路资产（不属于检测模型文件夹，单独查）
 VECTOR_ITEMS = (
-    ("vecrot/models/adaptor_sc_055m/trainable.pt",
-     "ScaleCond 适配器（网盘 models 包）", True, 500 * 1024),
-    ("vecrot/models/official_vocab_635/model.safetensors",
-     "轮廓基座（635 词表，按 prune 映射重建）", True, 1400 * 1024 * 1024),
-    ("vecrot/models/official_vocab_635/tokenizer.json",
-     "轮廓基座 tokenizer", True, 1024),
-    ("vecrot/models/official_vocab_635/config.json",
-     "轮廓基座配置", True, 256),
-    ("vecrot/lib/vectorizer.py",
-     "VectorLLM 推理封装（仓库自带）", True, 1024),
-    ("vecrot/lib/vectorllm/hub.py",
-     "VectorLLM 模型构建代码（仓库自带）", True, 256),
-    ("vecrot/models/base_v1/model.safetensors",
-     "VectorLLM v1 基座原料（一般不需要）", False, 1700 * 1024 * 1024),
+    ("vecrot/models/lejepa_j15/trainable.pt",
+     "LeJEPA J15 轮廓权重", True, 100 * 1024 * 1024),
+    ("vecrot/models/lejepa_j15/arch.json",
+     "LeJEPA J15 结构配置", True, 100),
+    ("vecrot/models/lejepa_j15/tokenizer.json",
+     "LeJEPA J15 tokenizer", True, 1024),
+    ("vecrot/models/lejepa_vits16_pretrain/model.safetensors",
+     "LeJEPA ViT-S/16 预训练视觉塔", True, 90 * 1024 * 1024),
+    ("vecrot/lib/vectorllm_v2/lejepa_model.py",
+     "LeJEPA 模型定义（仓库自带）", True, 1024),
+    ("vecrot/lib/vectorllm_v2/neighbor_prompt.py",
+     "LeJEPA NGP 邻框栅格化（仓库自带）", True, 256),
+    ("vecrot/lib/vectorllm_v2/scale_edge.py",
+     "LeJEPA NGP 残差缩放（仓库自带）", True, 256),
+    ("vecrot/lib/vectorllm_v2/global_fusion.py",
+     "LeJEPA 全局融合依赖（仓库自带）", True, 256),
+    ("vecrot/lib/vectorllm_v2/poly_repair.py",
+     "多边形合法化修复（仓库自带）", True, 256),
 )
 
 #: 检测源码树
 SOURCE_ITEMS = (
     ("third_party/Strip-R-CNN",
      "Strip-R-CNN（MMRotate 分支）源码", True, 1024),
-    ("third_party/Strip-R-CNN/configs/gzda/gzda_dataset.py",
-     "贵州数据集注册模块", True, 1),
-    ("third_party/RiO-DETRv2",
-     "RiO-DETR / RiO-DETRv2 源码（随 GitHub 分发）", True, 1024),
-    ("third_party/RiO-DETRv2/engine/core",
-     "RiO-DETR 模型构建入口（engine.core.YAMLConfig）", True, 1),
+    ("third_party/Strip-R-CNN/configs/allobb/strip_s_allobb_12e_2gpu_gpu5.py",
+     "多域 Strip-R-CNN 配置", True, 1),
 )
 
 RENAME_HINTS = {
-    "official_vocab_635": "vecrot/models/official_vocab_635",
-    "best_mAP_iter_37620.pth": "vecrot/models/detector_strip_s_scene",
-    "best_mAP_iter_90288.pth": "vecrot/models/detector_strip_s",
+    "lejepa_j15": "vecrot/models/lejepa_j15",
+    "lejepa_vits16_pretrain": "vecrot/models/lejepa_vits16_pretrain",
+    "best_mAP_epoch_12.pth": "vecrot/models/strip-r-cnn",
     "model.json": "docs/模型下载.md 的「模型文件夹约定」",
 }
 

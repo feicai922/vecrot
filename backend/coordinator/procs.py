@@ -72,18 +72,20 @@ class WorkerProcess:
 
     def __init__(self, argv: list[str], env: dict, cwd: str | None = None,
                  on_stdout: "callable | None" = None,
-                 on_stderr: "callable | None" = None):
+                 on_stderr: "callable | None" = None,
+                 stdin_pipe: bool = False):
         self.argv = argv
         self._out_chunks: list[bytes] = []
         self._err_chunks: list[bytes] = []
         self._on_stdout = on_stdout
         self._on_stderr = on_stderr
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._proc = subprocess.Popen(
             argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if stdin_pipe else subprocess.DEVNULL,
             cwd=cwd,
             env=env,
             # Windows：不弹窗、独立进程组，便于按树回收
@@ -134,6 +136,17 @@ class WorkerProcess:
     def stdout_bytes(self) -> bytes:
         with self._lock:
             return b"".join(self._out_chunks)
+
+    def send(self, obj: dict) -> None:
+        """向常驻 worker 的 stdin 写一行 JSON 命令（线程安全）。"""
+        import json
+
+        line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._write_lock:
+            if self._proc.stdin is None:
+                raise RuntimeError("worker stdin 未打开（启动时需 stdin_pipe=True）")
+            self._proc.stdin.write(line)
+            self._proc.stdin.flush()
 
     def stderr_text(self) -> str:
         with self._lock:

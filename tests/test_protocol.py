@@ -140,13 +140,12 @@ def test_jobspec_rejects_overlap_ge_tile():
     assert "tile_overlap" in ei.value.message
 
 
-def test_jobspec_rejects_pipelined_mode_explicitly():
-    """流水线是 M5 能力：必须明确拒绝，不能悄悄退回串行。"""
+def test_jobspec_accepts_pipelined_mode():
+    """流水线模式（M5）已实现：pipelined 必须能通过校验并保留在 spec 里。"""
     job = _base_job()
     job["inference"]["mode"] = "pipelined"
-    with pytest.raises(JobSpecError) as ei:
-        parse_job_spec(job)
-    assert ei.value.code == "MODE_NOT_IMPLEMENTED"
+    spec = parse_job_spec(job)
+    assert spec.inference.mode == "pipelined"
 
 
 def test_jobspec_rejects_guessed_crs():

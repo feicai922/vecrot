@@ -47,6 +47,11 @@ class InferenceParams:
     detector_options: dict = field(default_factory=dict)
     vector_ckpt: str | None = None
     vector_base: str | None = None
+    #: LeJEPA 轮廓后端的视觉塔预训练目录（覆盖 arch.json 的训练机绝对路径）
+    vector_lejepa_dir: str | None = None
+    #: 轮廓后端专用参数（``valid_polygons`` / ``max_new_tokens`` …），来自 model.json 的
+    #: ``vector`` 块。只接受一层平铺标量，理由同 ``detector_options``。
+    vector_options: dict = field(default_factory=dict)
     #: 场景分类阈值：带 scene_head 的检测模型低于此值直接判「无建筑」并跳过。
     #: None = 用 manifest / 默认 0.5
     scene_threshold: float | None = None
@@ -141,27 +146,94 @@ def _detector_options(inf_raw: dict) -> dict:
     与其透传到模型里报奇怪的错，不如在这里拒绝。
     """
     raw = inf_raw.get("detector_options")
+    return _flat_scalars(raw, "inference.detector_options")
+
+
+def _vector_options(inf_raw: dict) -> dict:
+    """解析 ``inference.vector_options``（轮廓后端带来的运行参数）。
+
+    只有 student 这类后端才需要（``valid_polygons`` 之类）；形状与
+    ``detector_options`` 相同，规则也一致。
+    """
+    raw = inf_raw.get("vector_options")
+    return _flat_scalars(raw, "inference.vector_options")
+
+
+def _flat_scalars(raw: Any, where: str) -> dict:
+    """校验并复制一层平铺的标量字典（``detector_options`` / ``vector_options`` 共用）。"""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
+        raise JobSpecError("JOB_SPEC_INVALID", f"{where} 必须是对象")
+    if len(raw) > 64:
         raise JobSpecError("JOB_SPEC_INVALID",
-                           "inference.detector_options 必须是对象")
-    if len(raw) > 32:
-        raise JobSpecError("JOB_SPEC_INVALID",
-                           f"inference.detector_options 条目过多（{len(raw)} > 32）")
+                           f"{where} 条目过多（{len(raw)} > 64）")
     out = {}
     for key, value in raw.items():
         if not isinstance(key, str) or not key.strip():
             raise JobSpecError("JOB_SPEC_INVALID",
-                               "inference.detector_options 的键必须是非空字符串")
+                               f"{where} 的键必须是非空字符串")
         if isinstance(value, bool) or isinstance(value, (int, float, str)):
             out[key.strip()] = value
         else:
             raise JobSpecError(
                 "JOB_SPEC_INVALID",
-                f"inference.detector_options.{key} 只接受数字/布尔/字符串，"
+                f"{where}.{key} 只接受数字/布尔/字符串，"
                 f"实际 {type(value).__name__}")
     return out
+
+
+def parse_inference(raw: Any) -> InferenceParams:
+    """解析 ``inference`` 段（job.json 与 ``serve`` 的 load 命令共用）。"""
+    if raw is not None and not isinstance(raw, dict):
+        raise JobSpecError("JOB_SPEC_INVALID", "inference 必须是对象")
+    inf_raw = raw or {}
+    tile_size = _num(inf_raw, "tile_size", 1024, int, lo=64, hi=4096)
+    overlap = _num(inf_raw, "tile_overlap", 256, int, lo=0)
+    if overlap >= tile_size:
+        raise JobSpecError("JOB_SPEC_INVALID",
+                           f"tile_overlap({overlap}) 必须小于 tile_size({tile_size})")
+    mode = inf_raw.get("mode", "sequential")
+    if mode not in ("sequential", "pipelined"):
+        raise JobSpecError("JOB_SPEC_INVALID", "inference.mode 只支持 sequential / pipelined")
+
+    def _opt_path(key: str) -> str | None:
+        """模型路径必须是绝对路径；相对路径一律拒绝（manifest 的相对基准与 job.json 不同）。"""
+        v = inf_raw.get(key)
+        if v is None or v == "":
+            return None
+        if not isinstance(v, str) or not os.path.isabs(v):
+            raise JobSpecError("JOB_SPEC_INVALID",
+                               f"inference.{key} 必须是绝对路径：{v!r}")
+        return v
+
+    return InferenceParams(
+        mode=mode,
+        detector_profile=inf_raw.get("detector_profile"),
+        vector_profile=inf_raw.get("vector_profile"),
+        detector_weights=_opt_path("detector_weights"),
+        detector_config=_opt_path("detector_config"),
+        detector_repo=_opt_path("detector_repo"),
+        detector_options=_detector_options(inf_raw),
+        detector_num_classes=(
+            int(inf_raw["detector_num_classes"])
+            if inf_raw.get("detector_num_classes") not in (None, "") else None),
+        vector_ckpt=_opt_path("vector_ckpt"),
+        vector_base=_opt_path("vector_base"),
+        vector_lejepa_dir=_opt_path("vector_lejepa_dir"),
+        vector_options=_vector_options(inf_raw),
+        scene_threshold=(
+            _num(inf_raw, "scene_threshold", None, float, lo=0.0, hi=1.0)
+            if inf_raw.get("scene_threshold") is not None else None),
+        score_threshold=_num(inf_raw, "score_threshold", 0.3, float, lo=0.0, hi=1.0),
+        tile_size=tile_size,
+        tile_overlap=overlap,
+        crop_expand=_num(inf_raw, "crop_expand", 1.45, float, lo=1.0, hi=4.0),
+        vector_batch=_num(inf_raw, "vector_batch", 4, int, lo=1, hi=512),
+        gpu_index=_num(inf_raw, "gpu_index", 0, int, lo=0),
+        det_dedup_iou=_num(inf_raw, "det_dedup_iou", 0.5, float, lo=0.0, hi=1.0),
+        max_retries=_num(inf_raw, "max_retries", 2, int, lo=0, hi=10),
+    )
 
 
 def parse_job_spec(raw: Any) -> JobSpec:
@@ -195,57 +267,7 @@ def parse_job_spec(raw: Any) -> JobSpec:
     if aoi_crs is not None and not isinstance(aoi_crs, str):
         raise JobSpecError("JOB_SPEC_INVALID", "input.aoi_crs 必须是字符串或 null")
 
-    inf_raw = raw.get("inference") or {}
-    if not isinstance(inf_raw, dict):
-        raise JobSpecError("JOB_SPEC_INVALID", "inference 必须是对象")
-    tile_size = _num(inf_raw, "tile_size", 1024, int, lo=64, hi=4096)
-    overlap = _num(inf_raw, "tile_overlap", 256, int, lo=0)
-    if overlap >= tile_size:
-        raise JobSpecError("JOB_SPEC_INVALID",
-                           f"tile_overlap({overlap}) 必须小于 tile_size({tile_size})")
-    mode = inf_raw.get("mode", "sequential")
-    if mode not in ("sequential", "pipelined"):
-        raise JobSpecError("JOB_SPEC_INVALID", "inference.mode 只支持 sequential / pipelined")
-    if mode == "pipelined":
-        # 文档 §11：流水线是 M5 阶段能力，首版明确拒绝而不是悄悄退回串行
-        raise JobSpecError("MODE_NOT_IMPLEMENTED",
-                           "inference.mode=pipelined 属于流水线第二阶段，本版本未实现")
-
-    def _opt_path(key: str) -> str | None:
-        """模型路径必须是绝对路径；相对路径一律拒绝（manifest 的相对基准与 job.json 不同）。"""
-        v = inf_raw.get(key)
-        if v is None or v == "":
-            return None
-        if not isinstance(v, str) or not os.path.isabs(v):
-            raise JobSpecError("JOB_SPEC_INVALID",
-                               f"inference.{key} 必须是绝对路径：{v!r}")
-        return v
-
-    inference = InferenceParams(
-        mode=mode,
-        detector_profile=inf_raw.get("detector_profile"),
-        vector_profile=inf_raw.get("vector_profile"),
-        detector_weights=_opt_path("detector_weights"),
-        detector_config=_opt_path("detector_config"),
-        detector_repo=_opt_path("detector_repo"),
-        detector_options=_detector_options(inf_raw),
-        detector_num_classes=(
-            int(inf_raw["detector_num_classes"])
-            if inf_raw.get("detector_num_classes") not in (None, "") else None),
-        vector_ckpt=_opt_path("vector_ckpt"),
-        vector_base=_opt_path("vector_base"),
-        scene_threshold=(
-            _num(inf_raw, "scene_threshold", None, float, lo=0.0, hi=1.0)
-            if inf_raw.get("scene_threshold") is not None else None),
-        score_threshold=_num(inf_raw, "score_threshold", 0.3, float, lo=0.0, hi=1.0),
-        tile_size=tile_size,
-        tile_overlap=overlap,
-        crop_expand=_num(inf_raw, "crop_expand", 1.45, float, lo=1.0, hi=4.0),
-        vector_batch=_num(inf_raw, "vector_batch", 4, int, lo=1, hi=512),
-        gpu_index=_num(inf_raw, "gpu_index", 0, int, lo=0),
-        det_dedup_iou=_num(inf_raw, "det_dedup_iou", 0.5, float, lo=0.0, hi=1.0),
-        max_retries=_num(inf_raw, "max_retries", 2, int, lo=0, hi=10),
-    )
+    inference = parse_inference(raw.get("inference"))
 
     out_raw = raw.get("output") or {}
     if not isinstance(out_raw, dict):

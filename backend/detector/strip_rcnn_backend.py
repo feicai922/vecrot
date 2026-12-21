@@ -223,6 +223,39 @@ def _mmrotate_datasets_dir(repo_dir: str | None) -> str | None:
     return None
 
 
+def _lookup_detector_class(type_name) -> type | None:
+    """按配置里的 ``model.type`` 找到已注册的模型类（找不到返回 None）。"""
+    if not type_name:
+        return None
+    try:
+        from mmrotate.models.builder import ROTATED_DETECTORS
+    except Exception:                     # noqa: BLE001 - 调用方按 None 处理
+        return None
+    # mmcv Registry 的 module_dict 是公开事实上的接口，但不同版本可能是
+    # _module_dict。两种都试，拿不到就当未知类。
+    for attr in ("module_dict", "_module_dict"):
+        registry = getattr(ROTATED_DETECTORS, attr, None)
+        if isinstance(registry, dict) and type_name in registry:
+            return registry[type_name]
+    return None
+
+
+def _scene_takes_threshold(cls: type) -> bool:
+    """这个 ``StripRCNNScene`` 是否从 ``scene_head.score_threshold`` 读阈值。
+
+    gzda 版读、allobb 版不读（它把 ``scene_head`` 原样展开给 ``SceneHead``）。
+    判据是**代码里有没有读这个键**，比按类名/模块名硬编码稳。
+    """
+    try:
+        import inspect
+
+        src = inspect.getsource(cls)
+    except (OSError, TypeError):
+        # 拿不到源码时保守处理：不注入，阈值改由推理侧兜底
+        return False
+    return "score_threshold" in src
+
+
 def import_mmrotate(repo_dir: str | None) -> tuple[object, list[str]]:
     """导入 mmrotate，绕过本分支 datasets/__init__ 的缺失导出。
 
@@ -291,6 +324,9 @@ class StripRcnnDetector:
         self.scene_threshold = float(options.get("scene_threshold", 0.5))
         self._model = None
         self._cfg = None
+        #: 场景门控是否要由**推理侧**自己做（allobb 版 scene_branch 不做内部门控）。
+        #: 在 ``_inject_scene_threshold`` 里按模型类的实际实现置位。
+        self._scene_gate_needed = False
         #: 最近一次推理的场景统计（供 report 汇总）
         self.scene_stats = {"has_scene_head": False, "skipped_windows": 0,
                             "evaluated_windows": 0}
@@ -451,6 +487,39 @@ class StripRcnnDetector:
 
     # ---------------------------------------------------------- 加载
 
+    def _inject_scene_threshold(self, cfg) -> None:
+        """把 ``scene_threshold`` 写进场景分支配置，兼容两套同名实现。
+
+        ``third_party/Strip-R-CNN`` 里有**两份** ``scene_branch.py``，类名相同但
+        接口不同，靠配置里的 ``custom_imports`` 决定实际用哪一份：
+
+        * ``configs/gzda/scene_branch.py``   —— ``StripRCNNScene(scene_head=None, ...)``
+          阈值由模型自身读取（``scene_head.score_threshold``），在 ``simple_test``
+          里判完再决定要不要跑 RPN。
+        * ``configs/allobb/scene_branch.py`` —— ``StripRCNNScene(scene_head, ...)``
+          把 ``scene_head`` **整个字典**展开成 ``SceneHead(**scene_head)``，
+          而 ``SceneHead.__init__`` 不认 ``score_threshold``。
+
+        所以往 ``scene_head`` 里塞 ``score_threshold`` 只在 gzda 版正确；对 allobb 版
+        会让 ``build_detector`` 直接抛
+        ``TypeError: StripRCNNScene.__init__() got an unexpected keyword argument``。
+
+        这里按**模型类的实际签名**决定注入位置，而不是按配置猜 —— 两版未来怎么改都不会
+        错配。allobb 版的阈值改由 ``self.scene_threshold`` 在推理侧生效（见
+        ``_scene_gate``）。
+        """
+        model_cfg = cfg.model or {}
+        scene = dict(model_cfg.get("scene_head") or {})
+        cls = _lookup_detector_class(model_cfg.get("type"))
+        if cls is not None and _scene_takes_threshold(cls):
+            # gzda 版：阈值是模型的配置项，写进 scene_head 由模型读取
+            scene["score_threshold"] = self.scene_threshold
+        else:
+            # allobb 版（或拿不到类）：SceneHead 不认 score_threshold，不能写进去。
+            # 它的 simple_test 也不做门控，所以在推理侧自己判一次。
+            self._scene_gate_needed = True
+        model_cfg["scene_head"] = scene
+
     def prepare(self) -> dict:
         self._check_prereqs()
         import sys
@@ -461,13 +530,14 @@ class StripRcnnDetector:
         mmrotate, import_patches = import_mmrotate(self.repo_dir)
 
         cfg, notes = self._derive_config()
-        # 把用户给的场景阈值写进模型配置，让 StripRCNNScene 在 simple_test 里用
         if "scene_head" in (cfg.model or {}):
-            sh = dict(cfg.model["scene_head"] or {})
-            sh["score_threshold"] = self.scene_threshold
-            cfg.model["scene_head"] = sh
+            # 场景阈值要写进配置，但**写到哪里取决于用哪一版 scene_branch.py**：
+            # 两套同名实现接口不同，塞错位置会 build 失败（或多塞一个关键字直接报
+            # StripRCNNScene: __init__() got an unexpected keyword argument）。
+            self._inject_scene_threshold(cfg)
             self.scene_stats["has_scene_head"] = True
         notes["import_patches"] = import_patches
+
         # mmdet 2.x 的 build_detector 不允许 test_cfg 同时出现在 cfg.model 内部
         # 与外层参数里（会 assert 失败）。只保留 cfg.model.test_cfg，
         # 且必须是 ConfigDict（TwoStageDetector 用 test_cfg.rpn 属性访问）。
@@ -525,6 +595,28 @@ class StripRcnnDetector:
             raise DetectorNotAvailable("DETECTOR_NOT_PREPARED", "prepare() 未成功调用")
         return [self._predict_one(w) for w in windows]
 
+    def _predict_scene_prob(self, tensor) -> float:
+        """单独算一次「有建筑」概率（allobb 版 scene_branch 不做内部门控时用）。
+
+        复用模型自己的 ``scene_head``：它已经在权重里，不需要额外加载。
+        任何异常都退化为「当作有建筑」（返回 1.0）——场景分支只是省算力的
+        优化，绝不能因为它失败而让整个窗口没有结果。
+        """
+        import torch
+
+        head = getattr(self._model, "scene_head", None)
+        if head is None:
+            return 1.0
+        try:
+            with torch.inference_mode():
+                feats = self._model.extract_feat(tensor)
+                logits = head(feats)
+                prob = float(logits.softmax(dim=1)[0, 1].item())
+            return prob
+        except Exception:                 # noqa: BLE001
+            return 1.0
+
+
     def _predict_one(self, w: dict) -> list[RawBox]:
         import numpy as np
         import torch
@@ -542,16 +634,35 @@ class StripRcnnDetector:
         # mmdet 的 simple_test 收到的是 img[0]，即带 batch 维的 (1,3,H,W)。
         # 只给 (3,H,W) 会让 StripNet 的 PatchEmbed 在 `_,_,H,W = x.shape` 处崩。
         tensor = torch.from_numpy(arr).unsqueeze(0).to(self.device)
+        # 两套 scene_branch 的门控方式不同：
+        #   gzda 版  —— simple_test 内部先判场景，低于阈值直接返回空结果，
+        #              并把概率写回 img_meta（所以下面的统计走 gzda 分支）；
+        #   allobb 版 —— simple_test 不门控，只有 return_scene=True 才顺带算概率。
+        # 对 allobb 版必须自己先判一次，否则「无建筑窗口直接跳过」这个能力会失效
+        # （检测照跑，白白浪费算力）。
+        gated_here = False
+        if self._scene_gate_needed:
+            prob = self._predict_scene_prob(tensor)
+            if prob < self.scene_threshold:
+                # 判为无建筑：与「检出 0 个框」完全一致，下游无需特判
+                self.scene_stats["has_scene_head"] = True
+                self.scene_stats["evaluated_windows"] += 1
+                self.scene_stats["skipped_windows"] += 1
+                self.scene_stats.setdefault("probs", []).append(round(float(prob), 4))
+                return []
+            gated_here = True
         with torch.inference_mode():
             result = self._model(return_loss=False,
                                  img=[tensor],
                                  img_metas=[[img_meta]],
                                  rescale=False)
 
-        # 场景分支：带 scene_head 的模型会把判定结果写回 img_meta。
-        # 低于阈值时模型内部已直接返回空结果（不跑 RPN/RoI），
-        # 这里只做统计，供 report 汇总「跳过了多少无建筑窗口」。
-        if "scene_prob" in img_meta:
+        # 场景分支统计。gzda 版由模型内部写入 img_meta；allobb 版是我们自己门控的，
+        # 只记一次，避免同一个窗口被统计两遍。
+        if gated_here:
+            self.scene_stats["has_scene_head"] = True
+            self.scene_stats["evaluated_windows"] += 1
+        elif "scene_prob" in img_meta:
             self.scene_stats["has_scene_head"] = True
             self.scene_stats["evaluated_windows"] += 1
             if not img_meta.get("scene_has_building", True):

@@ -35,7 +35,13 @@
       "weights": "best_mAP_iter_37620.pth",
       "config": "repo:configs/gzda/strip_s_gzda_fusion.py",
       "detector_options": {"score_thr": 0.05, "nms_iou": 0.3},
-      "vector": {"ckpt": "../adaptor_sc_055m", "base": "../official_vocab_635"},
+      "vector": {
+        "profile": "lejepa",              // vecrot / distilled / lejepa
+        "ckpt": "models:lejepa_j15",
+        "lejepa_dir": "models:lejepa_vits16_pretrain",
+        "max_new_tokens": 64,
+        "valid_polygons": true
+      },
       "order": 10,
       "enabled": true,
       "note": "面板上显示的一句话说明"
@@ -79,10 +85,6 @@ SPEC_VERSION = 1
 BACKEND_REQUIRED_FILES = {
     "strip_s_gzda": ("weights", "config"),
     "strip_rcnn": ("weights", "config"),
-    "mmrotate_obb": ("weights", "config"),
-    "mmdet_hbb": ("weights", "config"),
-    "rtdetr_hf": ("weights",),
-    "rio_detr": ("weights", "config"),
     "jsonl": (),
 }
 
@@ -90,12 +92,31 @@ BACKEND_REQUIRED_FILES = {
 BACKEND_LABELS = {
     "strip_s_gzda": "Strip-R-CNN（MMRotate 旋转框）",
     "strip_rcnn": "Strip-R-CNN（MMRotate 旋转框）",
-    "mmrotate_obb": "MMRotate 旋转框",
-    "mmdet_hbb": "MMDetection 水平框",
-    "rtdetr_hf": "RT-DETR（HF Transformers 水平框）",
-    "rio_detr": "RiO-DETR（YAML 配置 + checkpoint 旋转框）",
     "jsonl": "只跑轮廓（读已有检测结果）",
 }
+
+#: 可用的**轮廓**后端 → 该后端需要的文件角色。
+#: 本分支仅保留 LeJEPA（32M ViT-S/16 + OccamDualNGP + Qwen3）。
+VECTOR_BACKEND_REQUIRED_FILES = {
+    "lejepa": ("vector_ckpt", "vector_lejepa_dir"),
+    "lejepa_v2": ("vector_ckpt", "vector_lejepa_dir"),
+}
+
+#: 轮廓后端 → 面板上显示的中文说明
+VECTOR_BACKEND_LABELS = {
+    "lejepa": "LeJEPA J15（32M ViT-S/16 + OccamDualNGP + Qwen3）",
+    "lejepa_v2": "LeJEPA（32M ViT-S/16 + OccamDualNGP + Qwen3）",
+    "null": "空轮廓器（合成矩形，仅用于无 GPU 时验证坐标链）",
+}
+
+
+#: ``model.json`` 的 ``vector`` 块里表示路径的键 → files 角色名。
+#: 其余标量键与 ``vector.options`` 一起进入 ``vector_options``。
+_VECTOR_PATH_ROLES = {
+    "ckpt": "vector_ckpt",
+    "lejepa_dir": "vector_lejepa_dir",
+}
+
 
 #: 文件角色 → job.json 的 inference 字段名
 _JOB_FIELD = {
@@ -103,7 +124,7 @@ _JOB_FIELD = {
     "config": "detector_config",
     "repo": "detector_repo",
     "vector_ckpt": "vector_ckpt",
-    "vector_base": "vector_base",
+    "vector_lejepa_dir": "vector_lejepa_dir",
 }
 
 #: 面板上文件角色的中文名
@@ -111,14 +132,17 @@ _ROLE_LABELS = {
     "weights": "权重",
     "config": "配置",
     "repo": "源码",
-    "vector_ckpt": "轮廓适配器",
-    "vector_base": "轮廓基座",
+    "vector_ckpt": "LeJEPA 轮廓权重",
+    "vector_lejepa_dir": "LeJEPA 视觉塔",
 }
 
-#: 已知的**资产目录**（轮廓适配器、词表基座等）：它们也是 vecrot/models 下的子目录，
-#: 但不是"检测模型文件夹"，扫描时静默忽略 —— 否则面板会提示
-#: "official_vocab_635 缺少 model.json"，纯属误导。
-ASSET_FOLDERS = ("adaptor_sc_055m", "official_vocab_635", "base_v1")
+#: 已知的**资产目录**（共用权重/视觉塔目录）：它们也是 vecrot/models 下的子目录，
+#: 但不是"检测模型文件夹"，扫描时静默忽略。
+ASSET_FOLDERS = (
+    "lejepa_j15",
+    "lejepa_vits16_pretrain",
+    "strip-r-cnn",
+)
 
 #: 覆盖模型根目录的环境变量（模型可以放在仓库外，避免几个 GB 的权重进 git 目录）
 MODELS_ROOT_ENV = "VECROT_MODELS_ROOT"
@@ -195,6 +219,11 @@ class ModelPreset:
     note: str = ""
     #: 后端专用参数（score_thr / nms_iou / max_per_img / scene_threshold …）
     detector_options: dict = field(default_factory=dict)
+    #: 轮廓后端：``None`` = 不声明，由 manifest 决定（向后兼容老 model.json）。
+    #: 声明了就覆盖 manifest，让「同一份检测权重 + 不同轮廓后端」成为独立选项。
+    vector_profile: str | None = None
+    #: 轮廓后端专用参数（device / vector_batch / valid_polygons …）
+    vector_options: dict = field(default_factory=dict)
     #: 来源文件夹（存疑时可回溯到磁盘）
     models_dir: str = ""
     #: 下拉排序（越小越前）与启用开关，直接来自 model.json
@@ -218,6 +247,11 @@ class ModelPreset:
             path = self.files.get(role)
             if not path:
                 out.append(f"{_ROLE_LABELS.get(role, role)}: （未配置）")
+        # 声明了轮廓后端就必须齐备：缺一个文件也跑不起来，提前在面板上标出来
+        for role in VECTOR_BACKEND_REQUIRED_FILES.get(self.vector_profile or (), ()):
+            path = self.files.get(role)
+            if not path:
+                out.append(f"{_ROLE_LABELS.get(role, role)}: （未配置）")
         for role, path in self.files.items():
             if not os.path.exists(path):
                 out.append(f"{_ROLE_LABELS.get(role, role)}: {path}")
@@ -237,6 +271,11 @@ class ModelPreset:
             out["detector_num_classes"] = int(self.num_classes)
         if self.detector_options:
             out["detector_options"] = dict(self.detector_options)
+        # 轮廓后端：只有文件夹明确声明时才覆盖 manifest 默认值
+        if self.vector_profile:
+            out["vector_profile"] = self.vector_profile
+        if self.vector_options:
+            out["vector_options"] = dict(self.vector_options)
         return out
 
     def describe(self) -> dict:
@@ -251,6 +290,10 @@ class ModelPreset:
             "note": self.note,
             "models_dir": self.models_dir,
             "detector_options": dict(self.detector_options),
+            "vector_profile": self.vector_profile,
+            "vector_backend_label": VECTOR_BACKEND_LABELS.get(
+                self.vector_profile or "", "") or "",
+            "vector_options": dict(self.vector_options),
             # 面板要显示"权重/配置/源码"这种中文角色名，集中在这里定义
             "files": {role: {"label": _ROLE_LABELS.get(role, role), "path": path}
                       for role, path in self.files.items()},
@@ -375,13 +418,42 @@ def load_spec(folder: str, repo_root: str, models_root: str) -> ModelPreset:
             files[role] = path
     vector = raw.get("vector") or {}
     if vector and not isinstance(vector, dict):
-        raise ModelSpecError("vector 必须是对象（{\"ckpt\": …, \"base\": …}）")
-    for role, decl in (("vector_ckpt", vector.get("ckpt")),
-                       ("vector_base", vector.get("base"))):
-        path = resolve_path(decl, folder, repo_root, models_root)
+        raise ModelSpecError(
+            "vector 必须是对象（{\"profile\": …, \"ckpt\": …, …}）")
+    # 轮廓后端：不写 = 跟随 manifest（老 model.json 保持原行为）
+    vector_profile = vector.get("profile")
+    if vector_profile is not None:
+        if not isinstance(vector_profile, str) or not vector_profile.strip():
+            raise ModelSpecError("vector.profile 必须是非空字符串")
+        vector_profile = vector_profile.strip()
+        if vector_profile not in VECTOR_BACKEND_REQUIRED_FILES:
+            raise ModelSpecError(
+                f"未知 vector.profile {vector_profile!r}"
+                f"（可选 {sorted(VECTOR_BACKEND_REQUIRED_FILES)}）")
+    for vkey, role in _VECTOR_PATH_ROLES.items():
+        path = resolve_path(vector.get(vkey), folder, repo_root, models_root)
         if path:
             files[role] = path
-
+    # 后端私有的运行参数：同时支持平铺写法（如 vector.max_new_tokens）与
+    # vector.options 子对象写法（后者优先级更高）。
+    vector_options: dict = {}
+    for vkey, value in vector.items():
+        if vkey in ("profile", "options") or vkey in _VECTOR_PATH_ROLES:
+            continue
+        if not _as_number_or_str(value):
+            raise ModelSpecError(
+                f"vector.{vkey} 只接受数字/布尔/字符串，实际 {type(value).__name__}")
+        vector_options[str(vkey)] = value
+    raw_vopts = vector.get("options") or {}
+    if raw_vopts and not isinstance(raw_vopts, dict):
+        raise ModelSpecError("vector.options 必须是对象")
+    for vkey, value in raw_vopts.items():
+        if not isinstance(vkey, str) or not vkey:
+            raise ModelSpecError("vector.options 的键必须是非空字符串")
+        if not _as_number_or_str(value):
+            raise ModelSpecError(
+                f"vector.options.{vkey} 只接受数字/布尔/字符串，实际 {type(value).__name__}")
+        vector_options[vkey] = value
     options = _check_options(raw.get("detector_options"), SPEC_FILENAME)
 
     note = raw.get("note") or ""
@@ -405,6 +477,7 @@ def load_spec(folder: str, repo_root: str, models_root: str) -> ModelPreset:
     return ModelPreset(
         key=key, label=label.strip(), backend=backend, files=files,
         num_classes=num_classes, note=note, detector_options=options,
+        vector_profile=vector_profile, vector_options=dict(vector_options),
         models_dir=os.path.normpath(folder), order=order, enabled=enabled,
         spec_error=spec_error)
 

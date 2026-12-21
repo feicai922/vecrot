@@ -23,7 +23,10 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
-PLUGIN_PARENT = os.path.join(REPO, "qgis_plugin")
+# 插件包直接在仓库根下（``<repo>/vecrot_qgis``）。早期布局是
+# ``<repo>/qgis_plugin/vecrot_qgis``，仓库扁平化后这里没跟着改，
+# 会导致 uic.loadUiType 找不到 dock_widget_base.ui。
+PLUGIN_PARENT = REPO
 
 results: list[tuple[bool, str]] = []
 

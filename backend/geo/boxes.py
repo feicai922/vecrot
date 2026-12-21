@@ -20,10 +20,17 @@ def rbox_corners(rbox: Sequence[float]) -> np.ndarray:
     cx, cy, w, h, ang = [float(v) for v in rbox]
     c, s = math.cos(ang), math.sin(ang)
     dx, dy = w / 2.0, h / 2.0
-    # 局部坐标 (±dx, ±dy) 经 R(ang) 旋转到图像坐标
-    local = np.array([[-dx, -dy], [dx, -dy], [dx, dy], [-dx, dy]], dtype=np.float64)
-    R = np.array([[c, -s], [s, c]], dtype=np.float64)
-    return local @ R.T + np.array([cx, cy], dtype=np.float64)
+    # 局部坐标 (±dx, ±dy) 经 R(ang) 旋转到图像坐标。
+    # 这里**显式展开**二维旋转，而不是写 ``local @ R.T``：4×2 @ 2×2 会走
+    # BLAS 的 gemm，而某些环境（实测 vecrot-geo 的 numpy 2.4.6 + 自带
+    # OpenBLAS）在延迟加载 BLAS DLL 时直接让进程以 0xc06d007f 崩溃 ——
+    # 没有 Python 异常可捕获，整条流水线静默死掉。这点算术用不到 BLAS。
+    return np.array([
+        [cx + (-dx) * c - (-dy) * s, cy + (-dx) * s + (-dy) * c],
+        [cx + (dx) * c - (-dy) * s, cy + (dx) * s + (-dy) * c],
+        [cx + (dx) * c - (dy) * s, cy + (dx) * s + (dy) * c],
+        [cx + (-dx) * c - (dy) * s, cy + (-dx) * s + (dy) * c],
+    ], dtype=np.float64)
 
 
 def corners_to_rbox(corners: Sequence[Sequence[float]]) -> tuple[float, float, float, float, float]:
@@ -263,3 +270,67 @@ def assign_det_ids(kept: Sequence[Detection], prefix: str = "d") -> list[dict]:
             "edge_truncated": bool(det.edge_truncated),
         })
     return out
+
+
+class StreamingDeduper:
+    """流式去重：检测一块处理一块，框一到就先决定要不要送轮廓。
+
+    规则与 ``dedup_detections`` 的排序一致（分数降序 → 边缘完整优先 → 窗口号 →
+    坐标 tie-break）；区别是到达顺序而不是全局排序：
+    * 新框与已保留框不重叠（IoU < 阈值）→ 直接保留；
+    * 新框与已保留框重叠且排名更差 → 被抑制；
+    * 新框排名更好 → 替换掉与之重叠的旧保留框（后者被标记为被新框抑制）。
+    因为窗口是流式到达的，这个「可替换」规则保证最终保留集与全局贪心基本一致；
+    协调器在流结束时仍会用 ``dedup_detections`` 做一次全量定稿。
+    """
+
+    def __init__(self, iou_threshold: float = 0.5, prefer_edge_complete: bool = True,
+                 cell: float = 128.0):
+        self.iou_threshold = float(iou_threshold)
+        self.prefer_edge_complete = bool(prefer_edge_complete)
+        self._index = _GridIndex(cell=cell)
+        self._kept: list = []
+        self._aabbs: list = []
+
+    def _rank(self, det: Detection):
+        edge_rank = 0 if (self.prefer_edge_complete and not det.edge_truncated) else 1
+        r = det.rbox
+        return (-det.score, edge_rank, det.window_id, round(r[0], 6), round(r[1], 6))
+
+    def add(self, det: Detection) -> dict:
+        aabb = det.aabb
+        overlaps = []
+        for k in self._index.query(aabb):
+            other = self._kept[k]
+            if other is None:
+                continue
+            if aabb_iou(aabb, self._aabbs[k]) <= 0.0:
+                continue
+            if rbox_iou(det.rbox, other.rbox) >= self.iou_threshold:
+                overlaps.append(k)
+        if not overlaps:
+            idx = len(self._kept)
+            self._kept.append(det)
+            self._aabbs.append(aabb)
+            self._index.insert(idx, aabb)
+            return {"accepted": True, "index": idx, "replaced": [],
+                    "replaced_dets": [], "suppressed_by": None}
+        best_k = min(overlaps, key=lambda k: self._rank(self._kept[k]))
+        if not (self._rank(det) < self._rank(self._kept[best_k])):
+            return {"accepted": False, "index": None, "replaced": [],
+                    "replaced_dets": [], "suppressed_by": best_k}
+        replaced = []
+        replaced_dets = []
+        for k in overlaps:
+            replaced.append(k)
+            replaced_dets.append(self._kept[k])
+            self._kept[k] = None
+        idx = len(self._kept)
+        self._kept.append(det)
+        self._aabbs.append(aabb)
+        self._index.insert(idx, aabb)
+        return {"accepted": True, "index": idx, "replaced": replaced,
+                "replaced_dets": replaced_dets, "suppressed_by": None}
+
+    def kept(self) -> list:
+        return [d for d in self._kept if d is not None]

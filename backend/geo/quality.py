@@ -176,3 +176,101 @@ def aoi_geometry(aoi_geo: dict):
     from shapely.geometry import shape
 
     return shape(aoi_geo)
+
+
+# ---------------------------------------------------------------- 轮廓质量诊断
+#: 轮廓与检测框的覆盖率低于它就算「覆盖不住建筑」，进 report 让人复核。
+#: 不是错误阈值 —— 只是标记，不改变任何输出（用户明确要求「只加诊断，不改行为」）。
+LOW_COVERAGE_WARN = 0.85
+#: 轮廓面积 / 检测框面积 的上限。远超这个说明轮廓外溢（可能把邻居框进来了）。
+HIGH_SPILL_WARN = 1.6
+
+
+def diagnose_against_box(geom, box_corners) -> dict:
+    """诊断一个轮廓相对它所属检测框的覆盖情况（**纯读，不改输出**）。
+
+    为什么需要：轮廓模型（teacher / student）在部分瓦片上会给出凹多边形或明显
+    偏小的形状 —— 视觉上是「菱形」且盖不住建筑。这套诊断把它量化成几个数，
+    方便按批复核，而不是只能靠肉眼看。
+
+    全部用**源像素平面**的同一种几何（框与轮廓都由调用方转好），不涉及 CRS。
+
+    返回的键：
+
+    * ``coverage``  轮廓 ∩ 框 / 框 —— 框有多少被轮廓盖住（<1 = 盖不住）
+    * ``precision`` 轮廓 ∩ 框 / 轮廓 —— 轮廓有多少落在框内（低 = 轮廓外溢）
+    * ``area_ratio`` 轮廓面积 / 框面积
+    * ``iou``       轮廓 ∩ 框 / 轮廓 ∪ 框
+    * ``box_coverage`` 同 ``coverage``（别名，便于阅读）
+    * ``concave_vertices`` 轮廓上的凹角个数（>0 基本就是「菱形/不规则」的来源）
+    * ``flags``     命中的告警标签
+    """
+    from shapely.geometry import Polygon
+
+    out = {
+        "coverage": None, "precision": None, "area_ratio": None, "iou": None,
+        "box_coverage": None, "concave_vertices": 0, "flags": [],
+    }
+    try:
+        box = Polygon([(float(x), float(y)) for x, y in box_corners])
+        if box.is_empty or box.area <= 0:
+            out["flags"].append("degenerate_box")
+            return out
+        poly = geom
+        if poly is None or poly.is_empty:
+            out["flags"].append("empty_polygon")
+            return out
+        inter_area = float(poly.intersection(box).area)
+        union_area = float(poly.union(box).area)
+        out["coverage"] = round(inter_area / box.area, 4)
+        out["precision"] = round(inter_area / poly.area, 4) if poly.area > 0 else None
+        out["area_ratio"] = round(float(poly.area) / box.area, 3)
+        out["iou"] = round(inter_area / union_area, 4) if union_area > 0 else 0.0
+        out["box_coverage"] = out["coverage"]
+        out["concave_vertices"] = count_concave_vertices(poly)
+    except Exception as exc:                       # noqa: BLE001 - 诊断绝不影响作业
+        out["flags"].append(f"diagnose_failed:{type(exc).__name__}")
+        return out
+
+    if out["coverage"] is not None and out["coverage"] < LOW_COVERAGE_WARN:
+        out["flags"].append("low_coverage")
+    if out["area_ratio"] is not None and out["area_ratio"] > HIGH_SPILL_WARN:
+        out["flags"].append("spill_outside_box")
+    if out["precision"] is not None and out["precision"] < LOW_COVERAGE_WARN:
+        out["flags"].append("polygon_outside_box")
+    if out["concave_vertices"] > 0:
+        out["flags"].append("concave")
+    return out
+
+
+def count_concave_vertices(geom) -> int:
+    """数外环上的凹角个数（叉积符号与其凸包不一致的顶点）。"""
+    try:
+        rings = []
+        if geom.geom_type == "Polygon":
+            rings = [geom.exterior]
+        elif geom.geom_type == "MultiPolygon":
+            rings = [p.exterior for p in geom.geoms if not p.is_empty]
+        total = 0
+        for ring in rings:
+            pts = list(ring.coords)[:-1]        # 去掉闭合重复点
+            n = len(pts)
+            if n < 4:
+                continue
+            # 先定朝向：鞋带公式为正 = 逆时针
+            area2 = 0.0
+            for i in range(n):
+                x1, y1 = pts[i]
+                x2, y2 = pts[(i + 1) % n]
+                area2 += x1 * y2 - x2 * y1
+            ccw = area2 > 0
+            for i in range(n):
+                ax, ay = pts[i - 1]
+                bx, by = pts[i]
+                cx, cy = pts[(i + 1) % n]
+                cross = (bx - ax) * (cy - by) - (by - ay) * (cx - bx)
+                if (cross < 0) if ccw else (cross > 0):
+                    total += 1
+        return total
+    except Exception:                              # noqa: BLE001
+        return 0

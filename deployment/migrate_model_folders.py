@@ -38,46 +38,25 @@ from backend.contracts import model_registry as mr   # noqa: E402
 
 #: 已知老目录 → model.json 内容（路径都相对模型文件夹，便于整包搬机器）
 LEGACY = {
-    "detector_strip_s_scene": {
+    "strip_s_multidomain": {
         "spec_version": 1,
-        "key": "strip_s_gzda_scene",
-        "label": "建筑专用 · Strip-R-CNN-S + 场景分类（大范围推理推荐）",
+        "key": "strip_s_multidomain",
+        "label": "Strip-R-CNN + LeJEPA J15",
         "backend": "strip_s_gzda",
+        "order": 5,
+        "enabled": True,
         "num_classes": 1,
         "repo": "repo:third_party/Strip-R-CNN",
-        "weights": "best_mAP_iter_37620.pth",
-        "config": "src:configs/gzda/strip_s_gzda_scene.py",
-        "detector_options": {"score_thr": 0.05, "nms_iou": 0.3,
-                             "max_per_img": 2000, "scene_threshold": 0.5},
-        "order": 10,
-        "note": "带 scene_head：先判窗口有无建筑，无建筑直接跳过检测与轮廓。"
-                "纯背景窗口耗时降到 1/3.5。",
-    },
-    "detector_strip_s": {
-        "spec_version": 1,
-        "key": "strip_s_gzda",
-        "label": "建筑专用 · Strip-R-CNN-S（旋转框，无场景分类）",
-        "backend": "strip_s_gzda",
-        "num_classes": 1,
-        "repo": "repo:third_party/Strip-R-CNN",
-        "weights": "best_mAP_iter_90288.pth",
-        "config": "src:configs/gzda/strip_s_gzda.py",
-        "detector_options": {"score_thr": 0.05, "nms_iou": 0.3, "max_per_img": 2000},
-        "order": 20,
-        "note": "不带场景分类的旧权重；功能被场景版覆盖，仅在需要复现旧结果时选它。",
-    },
-    "detector_rt-detr_bbox": {
-        "spec_version": 1,
-        "key": "rtdetr_roof",
-        "label": "卫星屋顶 · RT-DETR R101vd（水平框，单类别）",
-        "backend": "rtdetr_hf",
-        "num_classes": 1,
-        # HF 是「目录即模型」：weights 指向文件夹自身
-        "weights": ".",
-        "detector_options": {"score_thr": 0.3},
-        "order": 40,
-        "note": "HF Transformers 版 RT-DETR，1 类屋顶，固定 640×640。"
-                "AP_small 仅 0.248，高分辨率影像小目标漏检偏多。",
+        "weights": "models:strip-r-cnn/best_mAP_epoch_12.pth",
+        "config": "src:configs/allobb/strip_s_allobb_12e_2gpu_gpu5.py",
+        "vector": {
+            "profile": "lejepa",
+            "ckpt": "models:lejepa_j15",
+            "lejepa_dir": "models:lejepa_vits16_pretrain",
+            "max_new_tokens": 64,
+            "valid_polygons": True,
+        },
+        "note": "多域 Strip-R-CNN-S（12 epoch，512 输入）+ LeJEPA J15（j_best step 90000，mix val mAP 0.81814，32M ViT-S/16 + OccamDualNGP）。",
     },
 }
 

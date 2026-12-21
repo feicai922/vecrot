@@ -491,11 +491,37 @@ deployment\envs\vector\python.exe   deployment\verify_vector_runtime.py     # 16
 | 大图整景长跑 | 只用窗口读取，未做 10 万级瓦片压力测试 |
 | 导出故障注入 | 有 staging + 校验，未注入写盘失败 |
 | 离线部署包 | 环境是 conda 目录，未验证搬迁 |
-| 多 GPU / 流水线（M5） | 未实现 |
-| **RiO-DETR 精度** | 只有 epoch 0 的中途权重可测，R/P 数字不代表模型能力 |
-| **融合数据集 Strip-R-CNN-S 精度** | 权重在 Windows 机器上；本次只验证"放文件夹即可被选中"，未跑真实瓦片 |
-| **轮廓模型替换** | 按需求暂缓；`model.json` 已留 `vector` 块可覆盖轮廓权重 |
-| Windows 侧实测 | 本次改动均在 Linux 侧完成静态/单元/真实权重验证，Windows 需按 docs 重跑 |
+| 多 GPU / 流水线（M5） | **已实现并验证（见 §5.4）** |
+| **RiO-DETR 精度** | 已随本分支移除（保留于 `main`） |
+| **融合数据集 Strip-R-CNN-S 精度** | 已接入 `strip_s_multidomain` 并在 Windows 实机跑通 |
+| **轮廓模型替换** | 已切换为 LeJEPA J15（`j_best`，step 90000，mix val 0.81814） |
+| Windows 侧实测 | 已完成：pytest、J15 GPU 冒烟、`serve` 预加载+流水线实测、QGIS 3.44.14 插件校验 |
+
+---
+
+## 5.4 本轮（2026-12-21）：Strip-R-CNN + LeJEPA J15、预加载常驻服务与实时流水线
+
+1. **模型收敛（仅保留 Strip-R-CNN + LeJEPA J15）**：
+   - 保留 `vecrot/models/` 下的 `strip_s_multidomain/`、`strip-r-cnn/`、`lejepa_j15/`（step 90000，val_map `0.81814`）、`lejepa_vits16_pretrain/`，合计 **400.3 MB**。
+   - 删除未使用的旧模型权重（释放约 5.4 GB）、`third_party/RiO-DETRv2`、`rio_detr` / `rtdetr_hf` / `mmdet_hbb` / `distilled` / `vecrot` teacher 后端代码与脚本（均保留在 `main` 分支历史中）。
+   - 环境收敛为三个 conda 环境：`vecrot-geo` / `vecrot-det` / `vecrot-vllm`。
+   - 补齐 `vecrot/lib/vectorllm_v2/` 缺失依赖：`neighbor_prompt.py`、`scale_edge.py`、`global_fusion.py`、`ctx_abc.py`、`poly_repair.py`。
+2. **预加载常驻服务 + 流水线重叠 + 实时预览**：
+   - 面板新增「加载环境/模型」按钮，启动 `backend.cli serve` 拉起常驻 `detector_worker --serve` 与 `vector_worker --serve`。
+   - `mode="pipelined"`：逐窗口检测 → `StreamingDeduper` 流式去重 → 立刻裁剪送轮廓线程（附带 `neighbor_rboxes` 给 NGP）→ 每 ≥0.5s 写出独立 `live_XXXX_{boxes,buildings}.gpkg` 并发 `preview_ready` 实时加载到 QGIS → 全量权威去重定稿后移除实时图层并加载最终成果。
+   - 合并并保留了 Windows 12-10 修复：`StripRCNNScene` 两版兼容、`rbox_corners` 显式展开避开 OpenBLAS 崩溃、纯读轮廓质检诊断、`install.py` 注册表同步。
+3. **关键修复**：
+   - 修复 Windows 匿名管道下 `serve.py` / `service.py` 阻塞读 `stdin` 与 `import numpy` 的 CRT 锁互卡及退出报错（`_enter_buffered_busy`），改为 `PeekNamedPipe` + `os.read` 非阻塞探测。
+   - 修复 `detector_worker --serve` 在 `backend is None` 时漏发 `control` 导致挂起、`WorkerSession.prepare()` 重载时未新建 `_WorkerClient`、`Service._handle_load` 未拒绝缺失 `inference`。
+   - `WorkerSession.matches()` 忽略运行时 `vector_batch`/`max_retries`/`derived_dir`，避免调批大小触发误报 `PRELOAD_MISMATCH`。
+4. **Windows 实机验证（NVIDIA T400 4 GB / QGIS 3.44.14）**：
+   - `verify_models.py` 全部就绪；`verify_model_registry.py` **15/15** 通过；`pytest tests/` **153 passed, 2 skipped**（含 `pipelined` 与 `serve` 复用 e2e）。
+   - 真实 J15 GPU 冒烟：加载 `6.22s`，参数 `32,092,258`，峰值显存 `151.8 MB`，2 框 `4.30s` 输出合法 8 顶点多边形。
+   - 真实 `backend.cli serve`（`strip_s_multidomain` + `lejepa_j15`，`test_buildings.tif`，`score_threshold=0.05`）：
+     - 预加载：`77.36s`
+     - 第 1 次流水线作业（含首次 CUDA/pyogrio 预热）：`88.42s`，4 框 / 4 轮廓，`preview_ready=1`，`mean_coverage=0.98`，`mean_iou=0.9709`，`flagged=0`
+     - 第 2 次流水线作业（复用常驻模型）：**`2.36s`**，4 框 / 4 轮廓，`preview_ready=1`，`rc=0` 优雅退出。
+   - `install.py` 安装到 QGIS 3.44.14 `default` profile 并同步注册表；`qgis_plugin_mount_check.py` **13/13** 通过；真实 QGIS 预加载/重载/实时预览/二次复用/退出校验 **15/15** 通过。
 
 ---
 

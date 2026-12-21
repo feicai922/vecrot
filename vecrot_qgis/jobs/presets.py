@@ -90,6 +90,20 @@ def _manifest_candidates() -> list[str]:
     两者不是同一个文件 —— 安装脚本写进前者、QGIS 读后者时就读不到。
 
     所以这里同时读多个来源，并对**已知部署位置**做文件系统扫描兜底。
+
+    顺序很重要，按「可信度」排：
+
+    1. 环境变量（显式指定，最权威）
+    2. **仓库内**：插件开发时就在仓库里，`_HERE` 向上找 ``deployment/`` 即可；
+       位置由代码自身决定，不可能被历史文件污染
+    3. QgsSettings / 注册表：``install.py`` 写入的部署线索。可能残留**上一次**
+       安装的值（实测：11 月装过的旧路径一直留在
+       ``HKCU\\Software\\QGIS\\QGIS3``，胜出后面板显示的是早已废弃仓库的模型，
+       新加的模型文件夹怎么都不出现）
+    4. 常见部署位置的文件系统扫描：最弱，最后兜底
+
+    ``_root_from_manifest_setting`` 会跳过 ``repo_root`` 已不存在的候选，
+    所以残留值的危害被限制在「指向一个仍然存在的旧仓库」这种情况。
     """
     out: list[str] = []
 
@@ -98,7 +112,16 @@ def _manifest_candidates() -> list[str]:
     if env:
         out.append(env)
 
-    # 2) QgsSettings，两种作用域都试
+    # 2) 仓库内（插件开发/本机安装时最可靠，不会被历史文件污染）
+    cur = _HERE
+    for _ in range(8):
+        out.append(os.path.join(cur, "deployment", "manifest.json"))
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+    # 3) QgsSettings，两种作用域都试
     try:
         from qgis.core import QgsSettings
 
@@ -113,20 +136,14 @@ def _manifest_candidates() -> list[str]:
     except Exception:                      # noqa: BLE001 - 无 QGIS
         pass
 
-    # 3) 文件系统扫描：安装脚本放置的固定位置 + 仓库内
+    # 4) 文件系统扫描兜底：常见部署位置。放最后 —— 这些路径可能与**别的**
+    #    历史安装/遗留文件重合，只能在没有更可靠线索时使用。
     home = os.path.expanduser("~")
     out += [
         os.path.join(home, "vecrot", "deployment", "manifest.json"),
         os.path.join("C:\\", "vecrot", "deployment", "manifest.json"),
         os.path.join("D:\\", "vecrot", "deployment", "manifest.json"),
     ]
-    cur = _HERE
-    for _ in range(8):
-        out.append(os.path.join(cur, "deployment", "manifest.json"))
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
     return out
 
 

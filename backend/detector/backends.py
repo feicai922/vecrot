@@ -149,31 +149,10 @@ def build_detector(profile: str, options: dict | None = None) -> DetectorBackend
         from .strip_rcnn_backend import StripRcnnDetector
 
         return StripRcnnDetector(options)
-    if profile == "mmrotate_obb":
-        # 任意 MMRotate 系的旋转框检测权重（用户自选 .pth + config）
-        from .strip_rcnn_backend import StripRcnnDetector
-
-        return StripRcnnDetector(options)
-    if profile == "mmdet_hbb":
-        # mmdetection 系的水平框检测权重（用户自选 .pth + config）
-        from .hbb_backend import HbbDetector
-
-        return HbbDetector(options)
-    if profile == "rtdetr_hf":
-        # HuggingFace Transformers 版 RT-DETR（目录形式：safetensors + config）
-        from .rtdetr_backend import RtdetrDetector
-
-        return RtdetrDetector(options)
-    if profile == "rio_detr":
-        # RiO-DETR / RiO-DETRv2（DEIM/D-FINE 血统：YAML 配置 + checkpoint）
-        from .rio_detr_backend import RioDetrDetector
-
-        return RioDetrDetector(options)
     raise DetectorNotAvailable(
         "DETECTOR_PROFILE_UNKNOWN",
         f"未知 detector_profile：{profile!r}"
-        "（可选 null / jsonl / strip_s_gzda / mmrotate_obb / mmdet_hbb / "
-        "rtdetr_hf / rio_detr）")
+        "（本分支仅保留 strip_s_gzda / strip_rcnn / jsonl / null）")
 
 
 def rgb_to_model_array(rgb: np.ndarray) -> np.ndarray:

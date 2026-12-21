@@ -133,7 +133,10 @@ def test_path_forms(tmp_path):
         os.path.normpath(os.path.join(REPO, "configs/gzda/x.py"))
     assert mr.resolve_path("models:other/best.pth", folder, REPO, str(tmp_path)) == \
         os.path.normpath(os.path.join(str(tmp_path), "other/best.pth"))
-    abs_path = os.path.join(os.sep, "tmp", "abs.pth")
+    # 必须是各平台真的绝对路径：`os.path.join(os.sep, "tmp")` 在 Windows 上得到
+    # `\tmp`，没有盘符，os.path.isabs 判 False，会走到「相对文件夹」分支。
+    abs_path = os.path.abspath(os.path.join(folder, "..", "abs.pth"))
+    assert os.path.isabs(abs_path)
     assert mr.resolve_path(abs_path, folder, REPO, str(tmp_path)) == \
         os.path.normpath(abs_path)
 
@@ -158,12 +161,9 @@ def test_empty_path_is_none(tmp_path):
 
 
 def test_all_resolved_paths_are_absolute(tmp_path):
-    folder = make_model_folder(str(tmp_path), "abs_check", _rio_spec(),
-                               {"last.pth": 16, "riov2.yml": 16},
+    folder = make_model_folder(str(tmp_path), "abs_check", _strip_spec(),
+                               {"best.pth": 16},
                                spec_name="model.json")
-    spec = _rio_spec(config="riov2.yml")
-    with open(os.path.join(folder, "model.json"), "w", encoding="utf-8") as f:
-        json.dump(spec, f)
     preset = mr.load_spec(folder, REPO, str(tmp_path))
     for role, path in preset.files.items():
         assert os.path.isabs(path), f"{role} 不是绝对路径：{path}"
@@ -234,72 +234,70 @@ def test_describe_exposes_role_labels(tmp_path):
 
 
 def test_to_job_fields_carries_repo_and_options(tmp_path):
-    folder = make_model_folder(str(tmp_path), "rio_gzda", _rio_spec(),
-                               {"last.pth": 16, "riov2_hgnetv2_x_gzda.yml": 16})
+    spec = _strip_spec(
+        detector_options={"score_thr": 0.15},
+        config="cfg.py",
+    )
+    folder = make_model_folder(str(tmp_path), "strip_case", spec,
+                               {"best.pth": 16, "cfg.py": 16})
     preset = mr.load_spec(folder, REPO, str(tmp_path))
     fields = preset.to_job_fields()
-    assert fields["detector_profile"] == "rio_detr"
+    assert fields["detector_profile"] == "strip_s_gzda"
     assert os.path.normpath(fields["detector_repo"]).endswith(
-        os.path.join("third_party", "RiO-DETRv2"))
-    assert fields["detector_weights"].endswith("last.pth")
-    assert fields["detector_config"].endswith(".yml")
+        os.path.join("third_party", "Strip-R-CNN"))
+    assert fields["detector_weights"].endswith("best.pth")
+    assert fields["detector_config"].endswith(".py")
     assert fields["detector_num_classes"] == 1
-    assert fields["detector_options"] == {"score_thr": 0.4}
+    assert fields["detector_options"] == {"score_thr": 0.15}
 
 
-def test_to_job_fields_hf_dir_model(tmp_path):
-    """HF 那种"目录即模型"：weights 写 '.' 应解析成文件夹自身。"""
-    spec = {"spec_version": 1, "key": "rtdetr", "label": "rtdetr",
-            "backend": "rtdetr_hf", "num_classes": 1, "weights": ".",
-            "detector_options": {"score_thr": 0.3}}
-    folder = make_model_folder(str(tmp_path), "detector_rt", spec,
-                               {"config.json": 32, "model.safetensors": 32})
+def test_to_job_fields_lejepa_dot_dir(tmp_path):
+    """目录类路径写 '.' 应解析成文件夹自身。"""
+    spec = _strip_spec(config="cfg.py", vector={
+        "profile": "lejepa", "ckpt": ".", "lejepa_dir": ".",
+        "max_new_tokens": 64, "valid_polygons": True,
+    })
+    folder = make_model_folder(str(tmp_path), "strip_lejepa", spec,
+                               {"best.pth": 32, "cfg.py": 16})
     preset = mr.load_spec(folder, REPO, str(tmp_path))
     assert preset.is_available()
-    assert os.path.normpath(preset.files["weights"]) == os.path.normpath(folder)
+    assert os.path.normpath(preset.files["vector_ckpt"]) == os.path.normpath(folder)
+    assert os.path.normpath(preset.files["vector_lejepa_dir"]) == os.path.normpath(folder)
 
 
 # ------------------------------------------------------------------ 迁移
 
 
 def test_migration_writes_valid_specs(tmp_path):
-    """迁移脚本为已知老目录写出的 model.json 必须能被注册表读成可用条目。"""
-    from deployment import migrate_model_folders as mig   # noqa: F401
+    """迁移脚本写出的 strip_s_multidomain model.json 必须能被注册表读成可用条目。"""
+    from deployment import migrate_model_folders as mig
+
     root = str(tmp_path)
-    for name, weight in (("detector_strip_s_scene", "best_mAP_iter_37620.pth"),
-                         ("detector_strip_s", "best_mAP_iter_90288.pth")):
-        folder = os.path.join(root, name)
-        os.makedirs(folder)
-        with open(os.path.join(folder, weight), "wb") as f:
-            f.write(b"\0" * 2048)
-    hf = os.path.join(root, "detector_rt-detr_bbox")
-    os.makedirs(hf)
-    for n in ("config.json", "model.safetensors"):
-        with open(os.path.join(hf, n), "wb") as f:
-            f.write(b"\0" * 2048)
+    os.makedirs(os.path.join(root, "strip_s_multidomain"))
+    os.makedirs(os.path.join(root, "strip-r-cnn"))
+    os.makedirs(os.path.join(root, "lejepa_j15"))
+    os.makedirs(os.path.join(root, "lejepa_vits16_pretrain"))
+    with open(os.path.join(root, "strip-r-cnn", "best_mAP_epoch_12.pth"), "wb") as f:
+        f.write(b"\0" * 2048)
 
     assert mig.main(["--models-root", root]) == 0
     presets, skipped = mr.scan(root, REPO)
     keys = {p.key for p in presets}
-    assert keys == {"strip_s_gzda_scene", "strip_s_gzda", "rtdetr_roof"}, keys
+    assert keys == {"strip_s_multidomain"}, keys
     assert skipped == []
-    for p in presets:
-        assert p.is_available(), (p.key, p.missing())
+    assert presets[0].is_available(), presets[0].missing()
 
 
 def test_migration_is_idempotent(tmp_path):
     from deployment import migrate_model_folders as mig
     root = str(tmp_path)
-    folder = os.path.join(root, "detector_strip_s_scene")
+    folder = os.path.join(root, "strip_s_multidomain")
     os.makedirs(folder)
-    with open(os.path.join(folder, "best_mAP_iter_37620.pth"), "wb") as f:
-        f.write(b"\0" * 2048)
     assert mig.main(["--models-root", root]) == 0
     path = os.path.join(folder, "model.json")
     first = open(path, encoding="utf-8").read()
-    # 用户手改过 → 再跑一次不能被覆盖
     with open(path, "w", encoding="utf-8") as f:
-        f.write(first.replace("大范围推理推荐", "我改过的说明"))
+        f.write(first.replace("Strip-R-CNN + LeJEPA J15", "我改过的说明"))
     edited = open(path, encoding="utf-8").read()
     assert mig.main(["--models-root", root]) == 0
     assert open(path, encoding="utf-8").read() == edited
@@ -347,11 +345,9 @@ def test_build_models_package_specs_are_valid(tmp_path):
     presets, skipped = mr.scan(models_dir, REPO)
     assert skipped == [], skipped
     keys = {p.key for p in presets}
-    assert {"strip_s_gzda_scene", "strip_s_gzda", "rtdetr_roof",
-            "strip_s_fusion", "rio_gzda"} <= keys, keys
+    assert {"strip_s_multidomain"} <= keys, keys
     for preset in presets:
         assert preset.spec_error == "", (preset.key, preset.spec_error)
-        # 只允许"权重还没拷进来"，声明本身不能缺字段
         assert all("未配置" not in m for m in preset.missing()), preset.missing()
 
 
@@ -404,8 +400,8 @@ def test_both_sides_scan_identically(tmp_path):
 
     root = str(tmp_path)
     make_model_folder(root, "a", _strip_spec(key="strip_a"), {"best.pth": 16})
-    make_model_folder(root, "b", _rio_spec(key="rio_b"),
-                      {"last.pth": 16, "riov2_hgnetv2_x_gzda.yml": 16})
+    make_model_folder(root, "b", _strip_spec(key="strip_b", backend="strip_rcnn"),
+                      {"best.pth": 16})
     saved_b = (bp.repo_root(), bp.models_root())
     saved_p = (pp.repo_root(), pp.models_root())
     try:
@@ -416,7 +412,7 @@ def test_both_sides_scan_identically(tmp_path):
         b = {p.key: (p.backend, p.num_classes, p.files, p.detector_options)
              for p in pp.PRESETS}
         assert a == b
-        assert set(a) == {"strip_a", "rio_b", "vector_only"}
+        assert set(a) == {"strip_a", "strip_b", "vector_only"}
     finally:
         bp.refresh_models_root(saved_b[1])
         pp.refresh_models_root(saved_p[1])
@@ -425,14 +421,14 @@ def test_both_sides_scan_identically(tmp_path):
 # ------------------------------------------------------------------ 后端与调度
 
 
-def test_rio_backend_is_known_profile():
-    """rio_detr 必须被工厂认识：缺源码时报 DETECTOR_REPO_MISSING 而不是 PROFILE_UNKNOWN。"""
-    from backend.detector.backends import DetectorNotAvailable, build_detector
+def test_lejepa_backend_is_known_profile():
+    """lejepa 必须被工厂认识：缺权重时报 VECTOR_CKPT_MISSING 而不是 PROFILE_UNKNOWN。"""
+    from backend.vectorizer.backends import VectorizeNotAvailable, build_vectorizer
 
-    backend = build_detector("rio_detr", {"detector_repo": "/nonexistent/rio"})
-    with pytest.raises(DetectorNotAvailable) as exc:
+    backend = build_vectorizer("lejepa", {"vector_ckpt": "/nonexistent/j15"})
+    with pytest.raises(VectorizeNotAvailable) as exc:
         backend.prepare()
-    assert exc.value.code == "DETECTOR_REPO_MISSING"
+    assert exc.value.code == "VECTOR_CKPT_MISSING"
 
 
 def test_unknown_profile_still_rejected():
@@ -443,8 +439,8 @@ def test_unknown_profile_still_rejected():
     assert exc.value.code == "DETECTOR_PROFILE_UNKNOWN"
 
 
-def test_rio_runs_in_its_own_environment(tmp_path):
-    """rio_detr 必须走 detector_rio 环境（torch 2.2 + timm），不能借用 mmcv 那套。"""
+def test_env_roles_use_three_envs(tmp_path):
+    """本分支仅使用 coordinator / detector / vector 三个环境。"""
     from backend.coordinator.runner import Coordinator
     from backend.contracts.jobspec import parse_job_spec
 
@@ -455,18 +451,18 @@ def test_rio_runs_in_its_own_environment(tmp_path):
                   "bands_rgb": [1, 2, 3],
                   "aoi_geojson": {"type": "Polygon",
                                   "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}},
-        "inference": {"detector_profile": "rio_detr"},
+        "inference": {"detector_profile": "strip_s_gzda"},
         "output": {"directory": REPO},
     })
-    manifest = {"environments": {"detector_rio": {"python": "/usr/bin/python3"},
-                                 "detector": {"python": "/usr/bin/python3"}}}
-    coord = Coordinator(spec, manifest, str(tmp_path))   # work_root 用临时目录，别污染仓库
-    assert coord._env_role_for("detector", {"profile": "rio_detr"}) == "detector_rio"
+    manifest = {"environments": {"detector": {"python": "/usr/bin/python3"},
+                                 "vector": {"python": "/usr/bin/python3"}}}
+    coord = Coordinator(spec, manifest, str(tmp_path))
     assert coord._env_role_for("detector", {"profile": "strip_s_gzda"}) == "detector"
-    assert coord._env_role_for("detector", {"profile": "rtdetr_hf"}) == "detector"
+    assert coord._env_role_for("detector", {"profile": "strip_rcnn"}) == "detector"
+    assert coord._env_role_for("vector", {"profile": "lejepa"}) == "vector"
 
 
-def test_rio_detector_options_reach_backend(tmp_path):
+def test_detector_options_reach_backend(tmp_path):
     """model.json 的阈值必须一路走到后端 options 里（不能被 manifest 默认值盖掉）。"""
     from backend.coordinator.runner import Coordinator
     from backend.contracts.jobspec import parse_job_spec
@@ -479,18 +475,125 @@ def test_rio_detector_options_reach_backend(tmp_path):
                   "aoi_geojson": {"type": "Polygon",
                                   "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}},
         "inference": {
-            "detector_profile": "rio_detr",
+            "detector_profile": "strip_s_gzda",
             "detector_weights": os.path.join(REPO, "w.pth"),
-            "detector_config": os.path.join(REPO, "c.yml"),
-            "detector_repo": os.path.join(REPO, "third_party", "RiO-DETRv2"),
+            "detector_config": os.path.join(REPO, "c.py"),
+            "detector_repo": os.path.join(REPO, "third_party", "Strip-R-CNN"),
             "detector_options": {"score_thr": 0.55, "max_per_img": 120},
         },
         "output": {"directory": REPO},
     })
     manifest = {"models": {"detector": {"profile": "strip_s_gzda", "score_thr": 0.05}}}
     got = Coordinator(spec, manifest, str(tmp_path))._detector_options()
-    assert got["profile"] == "rio_detr"
-    assert got["options"]["score_thr"] == 0.55        # job 压过 manifest
+    assert got["profile"] == "strip_s_gzda"
+    assert got["options"]["score_thr"] == 0.55
     assert got["options"]["max_per_img"] == 120
-    assert got["options"]["detector_repo"].endswith("RiO-DETRv2")
-    assert got["options"]["detector_config"].endswith("c.yml")
+    assert got["options"]["strip_rcnn_repo"].endswith("Strip-R-CNN")
+    assert got["options"]["detector_config"].endswith("c.py")
+
+
+# ----------------------------------------------------- 轮廓后端（vector 块）
+
+
+def _lejepa_vector():
+    """LeJEPA J15 轮廓后端的 ``vector`` 块。"""
+    return {
+        "profile": "lejepa",
+        "ckpt": "models:lejepa_j15",
+        "lejepa_dir": "models:lejepa_vits16_pretrain",
+        "max_new_tokens": 64,
+        "valid_polygons": True,
+    }
+
+
+def test_vector_block_parses(tmp_path):
+    """model.json 的 vector 块要解析成 profile + LeJEPA 文件角色 + options。"""
+    spec = _strip_spec(vector=_lejepa_vector(), config="cfg.py")
+    folder = make_model_folder(str(tmp_path), "multi", spec, {
+        "best.pth": 16, "cfg.py": 8,
+        "../lejepa_j15/trainable.pt": 16,
+        "../lejepa_j15/arch.json": 8,
+        "../lejepa_vits16_pretrain/model.safetensors": 16,
+    })
+    preset = mr.load_spec(folder, REPO, str(tmp_path))
+    assert preset.vector_profile == "lejepa"
+    assert preset.vector_options == {"max_new_tokens": 64, "valid_polygons": True}
+    assert preset.is_available(), preset.missing()
+    for role in ("vector_ckpt", "vector_lejepa_dir"):
+        assert role in preset.files, f"缺少角色 {role}"
+        assert os.path.isabs(preset.files[role])
+
+
+def test_vector_block_missing_file_is_reported(tmp_path):
+    """声明了 LeJEPA 却缺视觉塔 → 面板必须报缺，而不是等作业跑一半才炸。"""
+    spec = _strip_spec(vector=_lejepa_vector(), config="cfg.py")
+    folder = make_model_folder(str(tmp_path), "multi", spec, {
+        "best.pth": 16, "cfg.py": 8,
+        "../lejepa_j15/trainable.pt": 16,
+    })
+    preset = mr.load_spec(folder, REPO, str(tmp_path))
+    assert not preset.is_available()
+    assert any("视觉塔" in m for m in preset.missing())
+
+
+def test_unknown_vector_profile_rejected(tmp_path):
+    """写错 profile 名要明确报错，不能静默退回默认。"""
+    spec = _strip_spec(vector={"profile": "not_a_backend"})
+    folder = make_model_folder(str(tmp_path), "bad", spec, {"best.pth": 16, "cfg.py": 8})
+    with pytest.raises(mr.ModelSpecError) as exc:
+        mr.load_spec(folder, REPO, str(tmp_path))
+    assert "vector.profile" in str(exc.value)
+
+
+def test_spec_without_vector_block_keeps_manifest_default(tmp_path):
+    """老 model.json 不写 vector：vector_profile 保持 None，仍由 manifest 决定。"""
+    folder = make_model_folder(str(tmp_path), "old", _strip_spec(),
+                               {"best.pth": 16, "cfg.py": 8})
+    preset = mr.load_spec(folder, REPO, str(tmp_path))
+    assert preset.vector_profile is None
+    assert "vector_profile" not in preset.to_job_fields()
+
+
+def test_vector_fields_reach_job_fields(tmp_path):
+    """to_job_fields 要把 LeJEPA 路径与后端参数带进 job.json。"""
+    spec = _strip_spec(vector=_lejepa_vector(), config="cfg.py")
+    folder = make_model_folder(str(tmp_path), "multi", spec, {
+        "best.pth": 16, "cfg.py": 8,
+        "../lejepa_j15/trainable.pt": 16,
+        "../lejepa_vits16_pretrain/model.safetensors": 16,
+    })
+    fields = mr.load_spec(folder, REPO, str(tmp_path)).to_job_fields()
+    assert fields["vector_profile"] == "lejepa"
+    assert fields["vector_options"] == {"max_new_tokens": 64, "valid_polygons": True}
+    assert os.path.isabs(fields["vector_ckpt"])
+    assert os.path.isabs(fields["vector_lejepa_dir"])
+
+
+def test_vector_options_reach_backend(tmp_path):
+    """model.json 的 vector 块必须一路走到 worker 的 options（含 lejepa_dir）。"""
+    from backend.coordinator.runner import Coordinator
+    from backend.contracts.jobspec import parse_job_spec
+
+    spec = parse_job_spec({
+        "schema_version": "1.0",
+        "job_id": "vector_opts_test",
+        "input": {"raster_path": os.path.join(REPO, "x.tif"),
+                  "bands_rgb": [1, 2, 3],
+                  "aoi_geojson": {"type": "Polygon",
+                                  "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}},
+        "inference": {
+            "detector_profile": "strip_s_gzda",
+            "vector_profile": "lejepa",
+            "vector_ckpt": os.path.join(REPO, "lejepa_j15"),
+            "vector_lejepa_dir": os.path.join(REPO, "lejepa_vits16_pretrain"),
+            "vector_options": {"max_new_tokens": 48, "valid_polygons": False},
+        },
+        "output": {"directory": REPO},
+    })
+    manifest = {"models": {"vectorizer": {"profile": "lejepa", "max_new_tokens": 64}}}
+    got = Coordinator(spec, manifest, str(tmp_path))._vector_options()
+    assert got["profile"] == "lejepa"
+    assert got["options"]["max_new_tokens"] == 48
+    assert got["options"]["valid_polygons"] is False
+    assert got["options"]["vector_ckpt"].endswith("lejepa_j15")
+    assert got["options"]["lejepa_dir"].endswith("lejepa_vits16_pretrain")

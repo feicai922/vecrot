@@ -11,6 +11,7 @@ SCHEMA_VERSION = "1.0"
 # 事件类别：UI 只依赖这些名字；未识别的事件按兼容性记录，不猜测语义。
 EVENT_TYPES = frozenset({
     "ready",
+    "preload",
     "stage_started",
     "progress",
     "warning",

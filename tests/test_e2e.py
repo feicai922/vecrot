@@ -374,3 +374,120 @@ def test_e2e_ledger_records_suppression(tmp_path):
     con.close()
     assert len(rows) == 1, f"抑制关系没落台账：{rows}"
     assert rows[0][2] > 0.5
+
+
+# ------------------------------------------------------------- 流水线 & 预加载
+
+
+def _service_reader(stream, q):
+    import queue as _q
+    for line in stream:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            q.put(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+
+
+def test_e2e_pipelined_mode_streams_preview(tmp_path):
+    """mode=pipelined：自动起常驻 worker，检测一块→立刻轮廓，并产出实时预览事件。"""
+    tmp = str(tmp_path)
+    raster = make_raster(os.path.join(tmp, "scene.tif"))
+    aoi, crs = aoi_for_raster(raster)
+    dets = write_detections_jsonl(os.path.join(tmp, "dets.jsonl"), [
+        {"window_id": 0, "boxes": [[60, 60, 40, 24, 0.0, 0.95],
+                                   [200, 120, 64, 32, 0.0, 0.90]]},
+    ])
+    manifest = write_manifest(tmp, detections_jsonl=dets)
+    code, events, out_dir, stderr = run_job(
+        tmp, raster, aoi, crs, manifest,
+        extra_inf={"mode": "pipelined", "score_threshold": 0.3})
+    assert code == 0, f"退出码 {code}\nstderr:\n{stderr[-3000:]}"
+    boxes, buildings, report = load_outputs(out_dir)
+    assert len(boxes) == 2 and len(buildings) == 2
+    stages = [e["stage"] for e in events if e["event"] == "stage_started"]
+    assert stages == ["VALIDATING", "PREPARING", "DETECTING", "DEDUPLICATING",
+                      "VECTORIZING", "EXPORTING"]
+    previews = [e for e in events if e["event"] == "preview_ready"]
+    assert previews, "流水线模式必须发出 preview_ready（实时写回 QGIS 用）"
+    live = (previews[-1].get("extra") or {}).get("live") or {}
+    assert live.get("boxes_gpkg") and os.path.isfile(live["boxes_gpkg"])
+    assert live.get("buildings_gpkg") and os.path.isfile(live["buildings_gpkg"])
+    assert report["counts"]["kept_boxes"] == 2
+
+
+def test_serve_preload_then_two_runs_reuse_models(tmp_path):
+    """serve：先 load 一次 → 连续两个 run 都直接执行（不再重复加载模型）。"""
+    import queue as _q
+    import threading
+
+    tmp = str(tmp_path)
+    raster = make_raster(os.path.join(tmp, "scene.tif"))
+    aoi, crs = aoi_for_raster(raster)
+    dets = write_detections_jsonl(os.path.join(tmp, "dets.jsonl"), [
+        {"window_id": 0, "boxes": [[60, 60, 40, 24, 0.0, 0.95]]},
+    ])
+    manifest = write_manifest(tmp, detections_jsonl=dets)
+    job_base = {
+        "schema_version": "1.0",
+        "input": {"raster_path": raster, "bands_rgb": [1, 2, 3],
+                  "aoi_geojson": aoi, "aoi_crs": crs},
+        "inference": {"mode": "pipelined", "score_threshold": 0.3,
+                      "tile_size": 512, "tile_overlap": 128, "vector_batch": 2},
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-m", "backend.cli", "serve",
+         "--manifest", manifest, "--work", os.path.join(tmp, "work")],
+        cwd=REPO, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    q: "_q.Queue" = _q.Queue()
+    threading.Thread(target=_service_reader, args=(proc.stdout, q), daemon=True).start()
+    events = []
+
+    def send(obj):
+        proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        proc.stdin.flush()
+
+    def wait_for(pred, timeout=120):
+        deadline = __import__("time").time() + timeout
+        while True:
+            remain = deadline - __import__("time").time()
+            if remain <= 0:
+                raise AssertionError("等待事件超时；已收到：" + json.dumps(events[-5:], ensure_ascii=False))
+            try:
+                ev = q.get(timeout=min(remain, 0.5))
+            except _q.Empty:
+                if proc.poll() is not None:
+                    raise AssertionError("服务进程已退出：" + proc.stderr.read()[-2000:])
+                continue
+            events.append(ev)
+            if pred(ev):
+                return ev
+
+    try:
+        send({"cmd": "load", "inference": job_base["inference"]})
+        ready = wait_for(lambda e: e.get("event") == "preload" and e.get("state") == "ready",
+                         timeout=120)
+        assert ready["event"] == "preload"
+
+        for i in range(2):
+            job = dict(job_base)
+            job["job_id"] = "serve_run_%d_%d" % (abs(hash(tmp)) % 100000, i)
+            job["output"] = {"directory": os.path.join(tmp, "out%d" % i),
+                             "crs_policy": "source"}
+            job_path = os.path.join(tmp, "job%d.json" % i)
+            with open(job_path, "w", encoding="utf-8") as f:
+                json.dump(job, f, ensure_ascii=False)
+            send({"cmd": "run", "job": job_path})
+            done = wait_for(lambda e: e.get("event") in ("completed", "failed", "cancelled"),
+                            timeout=120)
+            assert done["event"] == "completed", json.dumps(done, ensure_ascii=False)
+            boxes, buildings, _rep = load_outputs(job["output"]["directory"])
+            assert len(boxes) == 1 and len(buildings) == 1
+        send({"cmd": "quit"})
+        proc.wait(timeout=15)
+    finally:
+        if proc.poll() is None:
+            proc.kill()

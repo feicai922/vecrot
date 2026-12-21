@@ -81,16 +81,22 @@ def test_scene_hooks_defines_hook():
 
 
 def _scene_models_root(tmp_path):
-    """按迁移脚本的口径造一个"场景分类模型文件夹"，返回 models 根。
-
-    直接复用 ``deployment/migrate_model_folders.py`` 里的声明，避免测试里
-    再写一份"理想的" model.json 而与实际迁移结果脱节。
-    """
-    from deployment.migrate_model_folders import LEGACY
-
+    """造一个带 scene_threshold 的 Strip-R-CNN 场景模型文件夹用于契约测试。"""
     root = str(tmp_path)
-    make_model_folder(root, "detector_strip_s_scene",
-                      dict(LEGACY["detector_strip_s_scene"]),
+    spec = {
+        "spec_version": 1,
+        "key": "strip_s_gzda_scene",
+        "label": "建筑专用 · Strip-R-CNN-S + 场景分类",
+        "backend": "strip_s_gzda",
+        "num_classes": 1,
+        "repo": "repo:third_party/Strip-R-CNN",
+        "weights": "best_mAP_iter_37620.pth",
+        "config": "src:configs/gzda/strip_s_gzda_scene.py",
+        "detector_options": {"score_thr": 0.05, "nms_iou": 0.3,
+                             "max_per_img": 2000, "scene_threshold": 0.5},
+        "order": 10,
+    }
+    make_model_folder(root, "detector_strip_s_scene", spec,
                       {"best_mAP_iter_37620.pth": 2048})
     return root
 

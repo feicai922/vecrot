@@ -9,7 +9,10 @@ SCHEMA_VERSION = "1.0"
 
 #: 必须写绝对路径的模型字段（相对路径一律拒绝：manifest 的相对基准与 job.json 不同）
 _MODEL_PATH_FIELDS = ("detector_weights", "detector_config", "detector_repo",
-                      "vector_ckpt", "vector_base")
+                      "vector_ckpt", "vector_lejepa_dir")
+
+#: 只接受一层平铺标量的后端参数字段（与 backend.contracts.jobspec 一致）
+_MODEL_OPTION_FIELDS = ("detector_options", "vector_options")
 
 
 class JobSpecProblem(ValueError):
@@ -32,7 +35,8 @@ def build_job_payload(raster_path: str, aoi_geojson: dict | None, aoi_crs: str |
                       gpu_index: int = 0, job_id: str | None = None,
                       detector_profile: str | None = None,
                       vector_profile: str | None = None,
-                      model_overrides: dict | None = None) -> dict:
+                      model_overrides: dict | None = None,
+                      mode: str = "sequential") -> dict:
     """组装 job.json 内容。
 
     校验在插件侧先做一遍，让用户在点"运行"前就拿到清晰错误，
@@ -78,7 +82,7 @@ def build_job_payload(raster_path: str, aoi_geojson: dict | None, aoi_crs: str |
             "aoi_crs": aoi_crs,
         },
         "inference": {
-            "mode": "sequential",
+            "mode": mode if mode in ("sequential", "pipelined") else "sequential",
             "score_threshold": float(score_threshold),
             "tile_size": int(tile_size),
             "tile_overlap": int(tile_overlap),
@@ -106,11 +110,12 @@ def build_job_payload(raster_path: str, aoi_geojson: dict | None, aoi_crs: str |
                 raise JobSpecProblem("MODEL_PATH_INVALID",
                                      f"{key} 必须是绝对路径：{val}")
             payload["inference"][key] = val
-        elif key == "detector_options":
-            # 模型文件夹带来的后端参数（score_thr / nms_iou / scene_threshold …）
+        elif key in _MODEL_OPTION_FIELDS:
+            # 模型文件夹带来的后端参数（检测：score_thr / nms_iou / scene_threshold；
+            # 轮廓：valid_polygons …）
             if not isinstance(val, dict):
                 raise JobSpecProblem("MODEL_OPTIONS_INVALID",
-                                     "detector_options 必须是对象")
+                                     f"{key} 必须是对象")
             opts = {}
             for ok, ov in val.items():
                 if isinstance(ov, bool) or isinstance(ov, (int, float, str)):
@@ -118,9 +123,9 @@ def build_job_payload(raster_path: str, aoi_geojson: dict | None, aoi_crs: str |
                 else:
                     raise JobSpecProblem(
                         "MODEL_OPTIONS_INVALID",
-                        f"detector_options.{ok} 只接受数字/布尔/字符串")
+                        f"{key}.{ok} 只接受数字/布尔/字符串")
             if opts:
-                payload["inference"]["detector_options"] = opts
+                payload["inference"][key] = opts
         elif isinstance(val, (dict, list, tuple)):
             raise JobSpecProblem("MODEL_OVERRIDE_INVALID",
                                  f"model_overrides.{key} 不能是嵌套结构")

@@ -42,10 +42,6 @@ CONDA_NAMES = {
     "coordinator": ("vecrot-geo", "vecrot_coord"),
     "detector": ("vecrot-det", "vecrot_det"),
     "vector": ("vecrot-vllm", "vecrot_vllm", "vecrot-vector"),
-    "detector_hf": ("vecrot-vllm", "vecrot_vllm"),
-    # RiO-DETR 需要 torch 2.2.2 + timm + cv2/numba/pycocotools，
-    # 与 detector(mmcv/torch2.0) 和 vector(torch2.4) 都不兼容，单独一套
-    "detector_rio": ("vecrot-rio", "vecrot_rio", "riodetr", "vecrot-riodetr"),
 }
 
 #: 环境角色 → 环境变量覆盖名
@@ -53,8 +49,6 @@ ENV_VARS = {
     "coordinator": "VECROT_PY_COORDINATOR",
     "detector": "VECROT_PY_DETECTOR",
     "vector": "VECROT_PY_VECTOR",
-    "detector_hf": "VECROT_PY_VECTOR",
-    "detector_rio": "VECROT_PY_RIO",
 }
 
 
@@ -110,16 +104,13 @@ def _candidate_pythons(role: str) -> list:
 
 def detect_environments() -> dict:
     mapping = {}
-    for role in ("coordinator", "detector", "vector", "detector_hf", "detector_rio"):
+    for role in ("coordinator", "detector", "vector"):
         found = ""
         for p in _candidate_pythons(role):
             if p and os.path.isfile(p):
                 found = p
                 break
         mapping[role] = found
-    # detector_hf 复用 vector 环境（transformers + torch 同版本）
-    if not mapping["detector_hf"] and mapping["vector"]:
-        mapping["detector_hf"] = mapping["vector"]
     return mapping
 
 
@@ -139,7 +130,7 @@ def build_manifest(check_only: bool = False) -> dict:
     models = m.get("models") or {}
     for key in ("detector", "vectorizer"):
         block = models.get(key) or {}
-        for fld in ("repo", "weights", "config", "vecrot_dir", "ckpt", "base",
+        for fld in ("repo", "weights", "config", "ckpt", "lejepa_dir",
                     "detections_jsonl"):
             if block.get(fld):
                 block[fld] = resolve(block[fld])
@@ -210,6 +201,23 @@ else:
 s.sync()
 if s.status() != QSettings.NoError:
     raise RuntimeError("无法写入目标 QGIS profile 设置")
+
+# QgsSettings("QGIS", "QGIS3") 在 Windows 上落到注册表
+# HKCU\\Software\\QGIS\\QGIS3，和上面这个 ini 不是同一个文件。
+# 插件读的是注册表那份 —— 只写 ini 会留下上一次安装的旧路径，
+# 面板就会显示旧仓库的模型（实测踩过：新模型文件夹怎么都不出现）。
+# 这里把注册表那份也覆盖掉，保证两边一致。
+try:
+    r = QSettings("QGIS", "QGIS3")
+    if enabled == "1":
+        r.setValue("vecrot/manifest_path", manifest)
+    else:
+        r.remove("vecrot/manifest_path")
+    r.sync()
+    print("[OK] 已同步注册表 QGIS/QGIS3 的 manifest 路径", flush=True)
+except Exception as exc:      # noqa: BLE001 - 非致命：ini 已写好
+    print("[WARN] 未能同步注册表设置：%s" % exc, flush=True)
+
 print("[OK] 已更新目标 profile 设置", flush=True)
 '''
 
@@ -234,22 +242,10 @@ def selfcheck(m: dict) -> int:
     problems = 0
 
     log("[3/4] 自检：Python 环境")
-    for role in ("coordinator", "detector", "vector", "detector_hf", "detector_rio"):
+    for role in ("coordinator", "detector", "vector"):
         p = ((m.get("environments") or {}).get(role) or {}).get("python", "")
         if p and os.path.isfile(p):
             log(f"       ✓ {role:12} {p}")
-            continue
-        if role == "detector_rio":
-            # 只有用户要跑 RiO-DETR 才需要；没建环境不算安装失败
-            log(f"       - {role:12} 未配置（只影响 RiO-DETR 模型）")
-            continue
-        if role == "detector_hf":
-            vec = ((m.get("environments") or {}).get("vector") or {}).get("python", "")
-            if vec and os.path.isfile(vec):
-                log(f"       ✗ {role:12} 应指向 vector 环境，但 manifest 里为空")
-                problems += 1
-            else:
-                log(f"       - {role:12} 未配置（只影响 RT-DETR）")
             continue
         log(f"       ✗ {role:12} 未找到")
         problems += 1
@@ -261,7 +257,6 @@ def selfcheck(m: dict) -> int:
         log("         setx VECROT_PY_COORDINATOR <vecrot-geo 环境的 python.exe 绝对路径>")
         log("         setx VECROT_PY_DETECTOR    <vecrot-det 环境的 python.exe 绝对路径>")
         log("         setx VECROT_PY_VECTOR      <vecrot-vllm 环境的 python.exe 绝对路径>")
-        log("         setx VECROT_PY_RIO         <vecrot-rio 环境的 python.exe 绝对路径>（跑 RiO-DETR 才需要）")
         log("       （setx 后要新开一个命令行窗口才生效）")
 
     log("\n[4/4] 自检：模型文件")

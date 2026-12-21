@@ -44,6 +44,29 @@ def _clean_path(python_exe: str, env_overrides: dict | None = None) -> str:
     return os.pathsep.join(dict.fromkeys(parts))
 
 
+def _build_process_env(python_exe: str, env_overrides: dict | None = None):
+    """构造 QProcessEnvironment：只保留必要系统变量，PATH 用协调器环境重建。"""
+    env = QProcessEnvironment()
+    # 只传协调器需要的环境；模型 worker 由协调器另行构造干净环境
+    for key in ("SystemRoot", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE",
+                "HOMEPATH", "APPDATA", "LOCALAPPDATA", "COMSPEC"):
+        val = os.environ.get(key)
+        if val:
+            env.insert(key, val)
+    # PATH 必须按协调器自己的环境重建，不能继承 QGIS 的。
+    # QGIS 的 bin 里带自己的 GDAL/PROJ DLL；协调器 import rasterio 时会先
+    # 命中那套版本不匹配的 DLL，报
+    # `ImportError: DLL load failed while importing _base: 找不到指定的程序`
+    # （实测：QGIS PATH 或干净 PATH 单独用都正常，混在一起必崩）。
+    env.insert("PATH", _clean_path(python_exe, env_overrides))
+    env.insert("PYTHONUTF8", "1")
+    env.insert("PYTHONIOENCODING", "utf-8")
+    env.insert("PYTHONUNBUFFERED", "1")
+    for k, v in (env_overrides or {}).items():
+        env.insert(k, str(v))
+    return env
+
+
 class EventBridge(QObject):
     """一次作业的进程桥。"""
 
@@ -81,25 +104,7 @@ class EventBridge(QObject):
         proc.setWorkingDirectory(cwd)
         proc.setProcessChannelMode(QProcess.SeparateChannels)
 
-        env = QProcessEnvironment()
-        # 只传协调器需要的环境；模型 worker 由协调器另行构造干净环境
-        for key in ("SystemRoot", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE",
-                    "HOMEPATH", "APPDATA", "LOCALAPPDATA", "COMSPEC"):
-            val = os.environ.get(key)
-            if val:
-                env.insert(key, val)
-        # PATH 必须按协调器自己的环境重建，不能继承 QGIS 的。
-        # QGIS 的 bin 里带自己的 GDAL/PROJ DLL；协调器 import rasterio 时会先
-        # 命中那套版本不匹配的 DLL，报
-        # `ImportError: DLL load failed while importing _base: 找不到指定的程序`
-        # （实测：QGIS PATH 或干净 PATH 单独用都正常，混在一起必崩）。
-        env.insert("PATH", _clean_path(python_exe, env_overrides))
-        env.insert("PYTHONUTF8", "1")
-        env.insert("PYTHONIOENCODING", "utf-8")
-        env.insert("PYTHONUNBUFFERED", "1")
-        for k, v in (env_overrides or {}).items():
-            env.insert(k, str(v))
-        proc.setProcessEnvironment(env)
+        proc.setProcessEnvironment(_build_process_env(python_exe, env_overrides))
 
         proc.readyReadStandardOutput.connect(self._on_stdout)
         proc.readyReadStandardError.connect(self._on_stderr)
@@ -256,3 +261,113 @@ def repo_root_from(manifest_path: str) -> str:
 
 def now_stamp() -> str:
     return time.strftime("%Y%m%d_%H%M%S")
+
+
+class ServiceBridge(QObject):
+    """常驻服务进程桥（``backend.cli serve``）。
+
+    与 EventBridge 的区别：进程不随作业退出；作业结束由事件（completed /
+    failed / cancelled）判定，命令通过 stdin 的 JSON 行发送。
+    """
+
+    event_received = pyqtSignal(dict)
+    log_line = pyqtSignal(str)
+    stopped = pyqtSignal(int)                 # 服务进程退出码
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._proc: QProcess | None = None
+        self._decoder = JsonlStreamDecoder()
+        self._seen: set = set()
+        self._err_buffer = bytearray()
+        self._kill_timer = QTimer(self)
+        self._kill_timer.setSingleShot(True)
+        self._kill_timer.timeout.connect(self._force_kill)
+
+    def start(self, python_exe: str, argv: list[str], cwd: str,
+              env_overrides: dict | None = None) -> None:
+        if self._proc is not None:
+            raise RuntimeError("服务已在运行")
+        proc = QProcess(self)
+        proc.setProgram(python_exe)
+        proc.setArguments(argv)
+        proc.setWorkingDirectory(cwd)
+        proc.setProcessChannelMode(QProcess.SeparateChannels)
+        proc.setProcessEnvironment(_build_process_env(python_exe, env_overrides))
+        proc.readyReadStandardOutput.connect(self._on_stdout)
+        proc.readyReadStandardError.connect(self._on_stderr)
+        proc.finished.connect(self._on_finished)
+        proc.errorOccurred.connect(self._on_error)
+        self._proc = proc
+        proc.start()
+
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.state() != QProcess.NotRunning
+
+    def send(self, obj: dict) -> None:
+        if not self.is_running() or self._proc is None:
+            raise RuntimeError("服务进程未运行")
+        data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        self._proc.write(data)
+
+    def request_cancel(self) -> None:
+        try:
+            self.send({"cmd": "cancel"})
+        except Exception:                     # noqa: BLE001
+            pass
+
+    def stop(self, grace_ms: int = 5000) -> None:
+        if self.is_running():
+            try:
+                self.send({"cmd": "quit"})
+            except Exception:                 # noqa: BLE001
+                pass
+            self._kill_timer.start(grace_ms)
+
+    def _force_kill(self) -> None:
+        if self._proc is not None and self._proc.state() != QProcess.NotRunning:
+            self.log_line.emit("服务停止超时，强制结束进程树")
+            self._proc.kill()
+
+    def _on_stdout(self) -> None:
+        if self._proc is None:
+            return
+        data = bytes(self._proc.readAllStandardOutput())
+        if not data:
+            return
+        for obj in self._decoder.feed(data):
+            seq = obj.get("seq")
+            if seq is not None:
+                if seq in self._seen:
+                    continue
+                self._seen.add(seq)
+            self.event_received.emit(obj)
+
+    def _on_stderr(self) -> None:
+        if self._proc is None:
+            return
+        data = bytes(self._proc.readAllStandardError())
+        if not data:
+            return
+        self._err_buffer.extend(data)
+        while True:
+            nl = self._err_buffer.find(b"\n")
+            if nl < 0:
+                break
+            line = bytes(self._err_buffer[:nl]).decode("utf-8", errors="replace").strip()
+            del self._err_buffer[: nl + 1]
+            if line:
+                self.log_line.emit(line)
+
+    def _on_error(self, err) -> None:
+        self.log_line.emit(f"服务 QProcess 错误：{err}")
+        if err == QProcess.FailedToStart:
+            self._proc = None
+            self.stopped.emit(-1)
+
+    def _on_finished(self, code, status) -> None:
+        for obj in self._decoder.flush():
+            self.event_received.emit(obj)
+        self._kill_timer.stop()
+        self._proc = None
+        self.stopped.emit(int(code))

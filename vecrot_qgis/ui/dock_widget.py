@@ -11,10 +11,11 @@ from qgis.PyQt import uic
 from qgis.PyQt.QtCore import Qt, pyqtSignal
 from qgis.PyQt.QtWidgets import QDockWidget, QFileDialog, QMessageBox
 
-from ..jobs.bridge import (EventBridge, coordinator_python, now_stamp, read_manifest,
-                           repo_root_from)
+from ..jobs.bridge import (EventBridge, ServiceBridge, coordinator_python,
+                           now_stamp, read_manifest, repo_root_from)
 from ..jobs.jobfile import JobSpecProblem, build_job_payload, write_job_file
-from ..layers.result_loader import load_results, open_report
+from ..layers.result_loader import (load_live, load_results, open_report,
+                                    remove_live)
 from ..maptools.aoi_tool import AoiRectangleTool, ensure_polygon_in_crs, geometry_area_m2
 
 FORM_CLASS, _ = uic.loadUiType(os.path.join(os.path.dirname(__file__), "dock_widget_base.ui"))
@@ -37,10 +38,20 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
         self.setupUi(self)
         self.iface = iface
         self.bridge: EventBridge | None = None
+        #: 常驻服务（「加载环境/模型」后一直活着，开始提取时直接复用）
+        self.service: ServiceBridge | None = None
         self.aoi_geometry = None
         self.aoi_crs = None
         self.last_out_dir: str | None = None
         self.manifest_path: str = ""
+        #: 预加载状态：模型就绪后「开始提取」才可用
+        self._preload_ready = False
+        self._preload_sig: str | None = None
+        self._pending_load_sig: str | None = None
+        self._job_running = False
+        self._pending_job_id: str | None = None
+        self._live_job_id: str | None = None
+        self._live_logged = False
 
         self._aoi_tool = None
         #: 当前作业的成果目录（增量提取时复用）
@@ -68,6 +79,7 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
         # 导致预设把所有路径拼到插件目录下、全部显示"缺文件"（实战报错）。
         self.drawAoiButton.toggled.connect(self._toggle_aoi_tool)
         self.clearAoiButton.clicked.connect(self._clear_aoi)
+        self.preloadButton.clicked.connect(self._preload)
         self.runButton.clicked.connect(self._run)
         self.cancelButton.clicked.connect(self._cancel)
         self.loadResultsButton.clicked.connect(self._load_results)
@@ -348,7 +360,11 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
         self.modelPresetCombo.blockSignals(False)
 
         if self._presets:
+            # 默认选中 order 最小的那个（已按 order 排好序），而不是硬编码某个 key：
+            # 精简包可能不含推荐模型，硬编码会选中不存在的一项。
+            self.modelPresetCombo.setCurrentIndex(0)
             self._on_preset_changed(0)
+
         else:
             lines = ["⚠ 没有可用的模型组合"]
             if self._skipped_folders:
@@ -386,6 +402,10 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
                 info.get("backend_label") or preset.backend,
                 (" · 类别数 %d" % preset.num_classes) if preset.num_classes else ""),
         ]
+        # 轮廓后端：同一份检测权重可以配 teacher 或 student，必须让用户看见用的是哪个
+        vec_label = info.get("vector_backend_label") or ""
+        if vec_label:
+            lines.append("轮廓：%s" % vec_label)
         # 模型来自哪个文件夹：换模型/排查错配时最有用的一行
         src = preset.models_dir or ""
         if src:
@@ -419,7 +439,14 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
             tip.append("%s = %s" % (label, path))
         self.modelDetailView.setToolTip(chr(10).join(tip))
         can_run = bool(info.get("available"))
-        self.runButton.setEnabled(can_run and self.bridge is None)
+        # 换模型后已加载的模型失效：提示重新加载，而不是拿旧模型跑
+        if can_run and self._preload_ready and self._preload_sig is not None:
+            if self._preload_sig != self._current_model_sig():
+                self._preload_ready = False
+                self._preload_sig = None
+                self.preloadStatusLabel.setText("模型已切换：请重新点「加载环境/模型」")
+                self._log("模型搭配已改变，已加载的模型失效，需要重新加载")
+        self._refresh_run_enabled()
         if not can_run:
             self._log("⚠ 模型组合 %s 缺少文件，无法运行" % preset.key)
             for miss in info["missing"]:
@@ -455,6 +482,165 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
         QgsSettings().setValue("vecrot/manifest_path", path)
         self._log(f"已切换部署 manifest：{path}（已记住）")
 
+    # ---------------------------------------------------------- 预加载（常驻服务）
+
+    @staticmethod
+    def _sig(obj) -> str:
+        import json
+
+        return json.dumps(obj, sort_keys=True, ensure_ascii=False)
+
+    def _current_model_sig(self):
+        try:
+            return self._sig(self._model_overrides())
+        except Exception:                      # noqa: BLE001
+            return None
+
+    def _refresh_run_enabled(self) -> None:
+        preset = self._current_preset()
+        info = self._preset_info.get(preset.key, {}) if preset is not None else {}
+        can_run = bool(info.get("available"))
+        ready = bool(self._preload_ready) and self._preload_sig == self._current_model_sig()
+        self.runButton.setEnabled(bool(can_run and ready and not self._job_running))
+
+    def _set_preload_state(self, state: str, message: str = "") -> None:
+        if state == "loading":
+            self.preloadStatusLabel.setText("模型加载中…（首次加载需要几十秒）")
+            self.preloadButton.setEnabled(False)
+            self.preloadButton.setText("加载中…")
+        elif state == "ready":
+            self.preloadStatusLabel.setText("模型已加载：" + message)
+            self.preloadButton.setEnabled(not self._job_running)
+            self.preloadButton.setText("重新加载环境/模型")
+        else:
+            self.preloadStatusLabel.setText("模型加载失败：" + message)
+            self.preloadButton.setEnabled(not self._job_running)
+            self.preloadButton.setText("加载环境/模型")
+        self._refresh_run_enabled()
+
+    def _preload(self) -> None:
+        """启动常驻服务并把当前所选模型（检测 + 轮廓）加载好。"""
+        if self._job_running:
+            QMessageBox.information(self, "作业进行中", "请等待当前作业结束或先取消")
+            return
+        if not self.manifest_path or not os.path.isfile(self.manifest_path):
+            QMessageBox.warning(self, "缺少部署 manifest",
+                                "请先在「高级设置 → 部署 manifest」选择 manifest.json")
+            return
+        try:
+            manifest = read_manifest(self.manifest_path)
+            python_exe = coordinator_python(manifest)
+            repo_root = repo_root_from(self.manifest_path)
+        except Exception as exc:                # noqa: BLE001
+            QMessageBox.critical(self, "部署配置不可用", str(exc))
+            return
+        try:
+            overrides = self._model_overrides()
+        except JobSpecProblem as exc:
+            QMessageBox.warning(self, "模型设置有误", f"{exc.code}: {exc.message}")
+            return
+        work_root = os.path.join(repo_root, "work")
+        if self.service is None or not self.service.is_running():
+            self.service = ServiceBridge(self)
+            self.service.event_received.connect(self._on_service_event)
+            self.service.log_line.connect(self._log)
+            self.service.stopped.connect(self._on_service_stopped)
+            try:
+                self.service.start(
+                    python_exe,
+                    ["-u", "-m", "backend.cli", "serve",
+                     "--manifest", self.manifest_path,
+                     "--work", work_root],
+                    cwd=repo_root,
+                )
+            except Exception as exc:            # noqa: BLE001
+                self.service = None
+                QMessageBox.critical(self, "无法启动服务", str(exc))
+                return
+        self._preload_ready = False
+        self._preload_sig = None
+        self._pending_load_sig = self._sig(overrides)
+        self._set_preload_state("loading")
+        self.stageLabel.setText("加载环境/模型…")
+        self._log("开始加载模型：检测 + 轮廓（各自独立环境，首次较慢）…")
+        try:
+            self.service.send({"cmd": "load", "inference": overrides})
+        except Exception as exc:                # noqa: BLE001
+            self._set_preload_state("failed", str(exc))
+            QMessageBox.critical(self, "无法发送加载命令", str(exc))
+
+    def _on_service_event(self, ev: dict) -> None:
+        event = ev.get("event")
+        if event == "preload":
+            state = ev.get("state")
+            msg = ev.get("message") or ""
+            if state == "loading":
+                self.stageLabel.setText(f"加载环境/模型：{msg}")
+                self._log(msg)
+            elif state == "ready":
+                info = ev.get("extra") or {}
+                self._preload_ready = True
+                self._preload_sig = self._pending_load_sig
+                det = info.get("detector_profile") or "?"
+                vec = info.get("vector_profile") or "?"
+                elapsed = info.get("elapsed_s")
+                text = f"检测 {det} / 轮廓 {vec}" + (
+                    f"（{elapsed}s）" if elapsed else "")
+                self._set_preload_state("ready", text)
+                self.stageLabel.setText("模型已加载，可开始提取")
+                self._log(f"✓ 模型已加载：{text}")
+            elif state == "failed":
+                self._preload_ready = False
+                self._preload_sig = None
+                self._set_preload_state("failed", msg)
+                self._log(f"✗ 模型加载失败：{msg}")
+                QMessageBox.critical(self, "模型加载失败", msg or "未知错误")
+            return
+        if event in ("completed", "failed", "cancelled"):
+            self._on_event(ev)
+            self._finish_service_job(ev)
+            return
+        self._on_event(ev)
+
+    def _on_service_stopped(self, code: int) -> None:
+        self._log(f"服务进程已退出（code={code}）")
+        self._preload_ready = False
+        self._preload_sig = None
+        self.service = None
+        self.preloadStatusLabel.setText("服务已停止：请重新点「加载环境/模型」")
+        self.preloadButton.setEnabled(True)
+        self.preloadButton.setText("加载环境/模型")
+        if self._job_running:
+            self._set_running(False)
+            self.stageLabel.setText("服务意外退出")
+        self._refresh_run_enabled()
+
+    def _finish_service_job(self, ev: dict) -> None:
+        extra = ev.get("extra") or {}
+        code = extra.get("exit_code")
+        if code is None:
+            code = (0 if ev.get("event") == "completed"
+                    else (20 if ev.get("event") == "cancelled" else 1))
+        self._on_finished(int(code), extra)
+
+    def _cleanup_live_layers(self) -> None:
+        jid = getattr(self, "_live_job_id", None)
+        if not jid:
+            return
+        try:
+            remove_live(QgsProject.instance(), jid)
+        except Exception:                       # noqa: BLE001
+            pass
+        run_dir = getattr(self, "_pending_run_dir", None)
+        if run_dir:
+            try:
+                import shutil
+
+                shutil.rmtree(os.path.join(run_dir, "live"), ignore_errors=True)
+            except Exception:                   # noqa: BLE001
+                pass
+        self._live_job_id = None
+
     # ---------------------------------------------------------- 运行
 
     def _run(self) -> None:
@@ -483,8 +669,19 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
         return ensure_polygon_in_crs(self.aoi_geometry, canvas_crs, canvas_crs)
 
     def _start_job(self, incremental: bool) -> None:
-        if self.bridge is not None and self.bridge.is_running():
+        if self._job_running or (self.bridge is not None and self.bridge.is_running()):
             QMessageBox.information(self, "作业进行中", "请等待当前作业结束或先取消")
+            return
+        if (self.service is None or not self.service.is_running()
+                or not self._preload_ready):
+            QMessageBox.information(
+                self, "模型未加载",
+                "请先点「加载环境/模型」把检测与轮廓模型加载好，再点「开始提取」。"
+                "\n加载只需一次：之后开始提取会立刻检测、检测完立刻出轮廓。")
+            return
+        if self._preload_sig != self._current_model_sig():
+            QMessageBox.information(self, "模型已切换",
+                                    "当前模型搭配与已加载的不一致，请重新点「加载环境/模型」。")
             return
         raster = self.rasterPathEdit.text().strip()
         out_dir = self.outputDirEdit.text().strip()
@@ -533,6 +730,7 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
                 job_id=job_id,
                 detector_profile=overrides.pop("detector_profile", None),
                 model_overrides=overrides,
+                mode="pipelined",
             )
         except JobSpecProblem as exc:
             QMessageBox.warning(self, "参数有问题", f"{exc.code}: {exc.message}")
@@ -545,36 +743,28 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
         # 记录本次是否为增量，收尾时据此决定「追加」还是「新建图层组」
         self._pending_incremental = incremental
         self._pending_run_dir = run_dir
-
-        self.bridge = EventBridge(self)
-        self.bridge.event_received.connect(self._on_event)
-        self.bridge.log_line.connect(self._log)
-        self.bridge.finished.connect(self._on_finished)
-        cancel_file = os.path.join(work_root, "jobs", job_id, "cancel.flag")
+        self._pending_job_id = job_id
+        self._live_job_id = None
+        self._live_logged = False
 
         self._set_running(True)
         self.progressBar.setValue(0)
         self.progressBar.setMaximum(0)
         mode = "增量" if incremental else "完整"
-        self.stageLabel.setText(f"启动外部协调器（{mode}）…")
-        self._log(f"{mode}作业 {job_id} 启动；输出 {run_dir}")
+        self.stageLabel.setText(f"启动实时提取（{mode}）…")
+        self._log(f"{mode}作业 {job_id} 启动（复用已加载模型）；输出 {run_dir}")
         try:
-            self.bridge.start(
-                python_exe,
-                ["-u", "-m", "backend.cli", "run",
-                 "--job", job_path,
-                 "--manifest", self.manifest_path,
-                 "--work", work_root,
-                 "--cancel-file", cancel_file],
-                cwd=repo_root,
-                cancel_file=cancel_file,
-            )
+            self.service.send({"cmd": "run", "job": job_path})
         except Exception as exc:                    # noqa: BLE001
             self._set_running(False)
             QMessageBox.critical(self, "无法启动作业", str(exc))
 
     def _cancel(self) -> None:
-        if self.bridge is not None and self.bridge.is_running():
+        if self._job_running and self.service is not None and self.service.is_running():
+            self.stageLabel.setText("正在结束当前批次…")
+            self.cancelButton.setEnabled(False)
+            self.service.request_cancel()
+        elif self.bridge is not None and self.bridge.is_running():
             self.stageLabel.setText("正在结束当前批次…")
             self.cancelButton.setEnabled(False)
             self.bridge.request_cancel()
@@ -609,6 +799,26 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
         elif event == "cancelled":
             self.stageLabel.setText("已取消")
             self._log("作业已取消；已完成部分保留在 work/ 下")
+        elif event == "preview_ready":
+            extra = ev.get("extra") or {}
+            live = extra.get("live") or {}
+            job_id = ev.get("job_id") or self._pending_job_id
+            if job_id and live.get("boxes_gpkg"):
+                try:
+                    load_live(QgsProject.instance(), job_id,
+                              live.get("boxes_gpkg"), live.get("buildings_gpkg"))
+                    self._live_job_id = job_id
+                    self.stageLabel.setText(
+                        f"实时输出：框 {live.get('boxes', 0)} / "
+                        f"建筑 {live.get('buildings', 0)}")
+                    if not self._live_logged:
+                        self._log(f"实时预览已写入地图（{job_id}）")
+                        self._live_logged = True
+                except Exception as exc:            # noqa: BLE001
+                    self._log(f"⚠ 实时图层刷新失败：{exc}")
+        elif event == "ready":
+            if ev.get("stage") == "IDLE":
+                self._log("模型已就绪，可继续框选提取")
         elif event == "completed":
             extra = ev.get("extra") or {}
             outputs = extra.get("outputs") or {}
@@ -647,9 +857,12 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
             self.stageLabel.setText(f"失败（退出码 {code}）")
             self._log(f"进程退出码 {code}")
 
-        # 作业成功结束后自动把成果加载到地图（用户不必再点一次）
+        # 作业成功结束后先移除实时预览图层，再加载最终成果
+        self._cleanup_live_layers()
         if code in (0, 10):
             run_dir = getattr(self, "_pending_run_dir", None)
+            if run_dir:
+                self._log_polygon_quality(run_dir)
             if getattr(self, "_pending_incremental", False) and run_dir:
                 # 增量：合并进基准成果并刷新已有图层
                 self._append_incremental(run_dir)
@@ -659,6 +872,45 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
                 self.continueButton.setEnabled(True)
                 self._auto_load(run_dir)
         self._pending_incremental = False
+
+    def _log_polygon_quality(self, run_dir: str) -> None:
+        """把轮廓质量诊断打到日志（只读报告，缺报告就静默跳过）。
+
+        「菱形轮廓 / 盖不住建筑」这类问题肉眼很难量化，作业完给一行汇总，
+        需要明细时再打开 report.json 的 polygon_diagnostics。
+        """
+        import json
+
+        path = os.path.join(run_dir, "report.json")
+        if not os.path.isfile(path):
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                q = (json.load(f) or {}).get("polygon_quality")
+        except (OSError, ValueError):
+            return
+        if not q:
+            return
+        n, flagged = q.get("evaluated") or 0, q.get("flagged") or 0
+        if not n:
+            return
+        cov = q.get("mean_coverage")
+        self._log(
+            "轮廓质检：共 %d 个，%d 个可疑（覆盖率<%.0f%% 或形状凹陷）；"
+            "平均覆盖率 %s" % (
+                n, flagged, 100 * (q.get("thresholds", {}).get("low_coverage") or 0.85),
+                ("%.1f%%" % (100 * cov)) if cov is not None else "—"))
+        if flagged:
+            parts = []
+            for key, label in (("low_coverage", "盖不住检测框"),
+                               ("concave", "形状凹陷/菱形"),
+                               ("spill_outside_box", "超出检测框")):
+                c = q.get(key) or 0
+                if c:
+                    parts.append("%s %d" % (label, c))
+            if parts:
+                self._log("  其中：" + "，".join(parts))
+            self._log("  明细见 report.json 的 polygon_diagnostics")
 
     def _auto_load(self, out_dir: str) -> None:
         """作业完成后自动加载成果图层（失败只记日志，不弹窗打断）。"""
@@ -735,7 +987,9 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
             QMessageBox.warning(self, "加载成果失败", str(exc))
 
     def _set_running(self, running: bool) -> None:
-        self.runButton.setEnabled(not running)
+        self._job_running = bool(running)
+        self._refresh_run_enabled()
+        self.preloadButton.setEnabled(not running)
         self.cancelButton.setEnabled(running)
         self.browseButton.setEnabled(not running)
         self.refreshLayersButton.setEnabled(not running)
@@ -776,6 +1030,13 @@ class VecrotDockWidget(QDockWidget, FORM_CLASS):
 
     def cleanup(self) -> None:
         """卸载/关闭时调用：取消作业并回收其创建的进程。"""
+        if self.service is not None and self.service.is_running():
+            try:
+                if self._job_running:
+                    self.service.request_cancel()
+                self.service.stop(grace_ms=5000)
+            except Exception:                   # noqa: BLE001
+                pass
         if self.bridge is not None and self.bridge.is_running():
             self.bridge.request_cancel(grace_ms=5000)
         if self._aoi_tool is not None:

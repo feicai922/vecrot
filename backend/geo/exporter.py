@@ -64,32 +64,12 @@ def _empty_frame(fields: list[str], crs: str, geom_type: str = "Polygon"):
     return gpd.GeoDataFrame(data, geometry="geometry", crs=crs)
 
 
-def export_outputs(job_id: str, detections: Sequence[dict], buildings: Sequence[dict],
-                   crs: str, output_dir: str, src_crs: str,
-                   aoi_policy: str, report: dict) -> ExportResult:
-    """写 staging 目录 → 校验 → 原子提升到 output_dir。
-
-    detections: 每个元素含 det_id/det_score/class_name/rbox/vector_status/
-                source_window/edge_truncated/clipped 与源像素 corners。
-    buildings:  每个元素含 det_id/det_score/geom_status/geom/polygon_source_px/
-                clipped/edge_truncated。
-    """
+def build_frames(job_id: str, detections: Sequence[dict], buildings: Sequence[dict],
+                 crs: str, report: dict):
+    """把行记录组装成两个 GeoDataFrame（最终导出与实时预览共用同一套代码）。"""
     import geopandas as gpd
     from shapely.geometry import MultiPolygon, Polygon
 
-    if not detections and not buildings:
-        pass                                    # 空结果也要写合法空层
-
-    os.makedirs(output_dir, exist_ok=True)
-    staging = os.path.join(output_dir, ".staging")
-    if os.path.exists(staging):
-        shutil.rmtree(staging)
-    os.makedirs(staging)
-
-    boxes_path = os.path.join(staging, "boxes.gpkg")
-    buildings_path = os.path.join(staging, "buildings.gpkg")
-
-    # ---- boxes：几何 Polygon（OBB 的四角），字段按 §9.1
     box_rows = []
     box_geoms = []
     for d in detections:
@@ -109,19 +89,15 @@ def export_outputs(job_id: str, detections: Sequence[dict], buildings: Sequence[
             "edge_truncated": bool(d.get("edge_truncated", False)),
             "clipped": bool(d.get("clipped", False)),
         })
-
     if box_rows:
         boxes_gdf = gpd.GeoDataFrame(box_rows, columns=BOX_FIELDS,
                                      geometry=box_geoms, crs=crs)
     else:
         boxes_gdf = _empty_frame(BOX_FIELDS, crs)
-    _write_layer(boxes_gdf, boxes_path, "boxes", "Polygon")
 
-    # ---- buildings：统一 MultiPolygon
     b_rows = []
     b_geoms = []
     pixel_area_scale = report.get("pixel_area_m2")
-
     for b in buildings:
         geom = b.get("geom")
         if geom is None:
@@ -144,20 +120,58 @@ def export_outputs(job_id: str, detections: Sequence[dict], buildings: Sequence[
             "area_m2": area_m2,
             "geom_reasons": ";".join(b.get("reasons") or []),
         })
-
     if b_rows:
         buildings_gdf = gpd.GeoDataFrame(b_rows, columns=BUILDING_FIELDS,
                                          geometry=b_geoms, crs=crs)
     else:
         buildings_gdf = _empty_frame(BUILDING_FIELDS, crs)
+    return boxes_gdf, buildings_gdf, len(box_rows), len(b_rows)
+
+
+def export_live(job_id: str, detections: Sequence[dict], buildings: Sequence[dict],
+                crs: str, boxes_path: str, buildings_path: str, report: dict) -> dict:
+    """写一份实时预览 GPKG（两个独立文件，避免 QGIS 打开时文件锁冲突）。"""
+    boxes_gdf, buildings_gdf, n_boxes, n_buildings = build_frames(
+        job_id, detections, buildings, crs, report)
+    _write_layer(boxes_gdf, boxes_path, "boxes", "Polygon")
+    _write_layer(buildings_gdf, buildings_path, "buildings", "MultiPolygon")
+    return {"boxes_gpkg": boxes_path, "buildings_gpkg": buildings_path,
+            "boxes": n_boxes, "buildings": n_buildings}
+
+
+def export_outputs(job_id: str, detections: Sequence[dict], buildings: Sequence[dict],
+                   crs: str, output_dir: str, src_crs: str,
+                   aoi_policy: str, report: dict) -> ExportResult:
+    """写 staging 目录 → 校验 → 原子提升到 output_dir。
+
+    detections: 每个元素含 det_id/det_score/class_name/rbox/vector_status/
+                source_window/edge_truncated/clipped 与源像素 corners。
+    buildings:  每个元素含 det_id/det_score/geom_status/geom/polygon_source_px/
+                clipped/edge_truncated。
+    """
+    if not detections and not buildings:
+        pass                                    # 空结果也要写合法空层
+
+    os.makedirs(output_dir, exist_ok=True)
+    staging = os.path.join(output_dir, ".staging")
+    if os.path.exists(staging):
+        shutil.rmtree(staging)
+    os.makedirs(staging)
+
+    boxes_path = os.path.join(staging, "boxes.gpkg")
+    buildings_path = os.path.join(staging, "buildings.gpkg")
+
+    boxes_gdf, buildings_gdf, n_boxes, n_buildings = build_frames(
+        job_id, detections, buildings, crs, report)
+    _write_layer(boxes_gdf, boxes_path, "boxes", "Polygon")
     _write_layer(buildings_gdf, buildings_path, "buildings", "MultiPolygon")
 
     # ---- 校验（§9.3）
-    _validate_gpkg(boxes_path, "boxes", "Polygon", len(box_rows), crs, BOX_FIELDS)
-    _validate_gpkg(buildings_path, "buildings", "MultiPolygon", len(b_rows), crs, BUILDING_FIELDS)
+    _validate_gpkg(boxes_path, "boxes", "Polygon", n_boxes, crs, BOX_FIELDS)
+    _validate_gpkg(buildings_path, "buildings", "MultiPolygon", n_buildings, crs, BUILDING_FIELDS)
 
-    det_ids = {r["det_id"] for r in box_rows}
-    b_ids = {r["det_id"] for r in b_rows}
+    det_ids = set(boxes_gdf["det_id"].tolist()) if n_boxes else set()
+    b_ids = set(buildings_gdf["det_id"].tolist()) if n_buildings else set()
     orphan = b_ids - det_ids
     if orphan:
         raise ExportError("EXPORT_ORPHAN_BUILDING",
@@ -182,8 +196,8 @@ def export_outputs(job_id: str, detections: Sequence[dict], buildings: Sequence[
         "crs": crs,
         "aoi_policy": aoi_policy,
         "counts": {
-            "boxes": len(box_rows),
-            "buildings": len(b_rows),
+            "boxes": n_boxes,
+            "buildings": n_buildings,
         },
         "files": {
             "boxes": {"name": "boxes.gpkg", "layer": "boxes", "sha256": _sha256(final_boxes),

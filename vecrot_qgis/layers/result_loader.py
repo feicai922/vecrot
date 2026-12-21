@@ -284,3 +284,64 @@ def refresh_layers_from(project, out_dir: str) -> int:
             group.addLayer(layer_obj)
             total += layer_obj.featureCount()
     return total
+
+
+# --------------------------------------------------------------- 实时预览（流水线）
+
+def load_live(project, job_id: str, boxes_gpkg: str, buildings_gpkg: str) -> int:
+    """把流水线实时预览 GPKG 载入/刷新到地图（此时还没有 manifest）。"""
+    group_name = f"Vecrot 实时 {job_id}"
+    root = project.layerTreeRoot()
+    group = root.findGroup(group_name)
+    if group is None:
+        group = root.insertGroup(0, group_name)
+        group.setExpanded(True)
+    count = 0
+    specs = [
+        (buildings_gpkg, "buildings", "建筑轮廓", False),
+        (boxes_gpkg, "boxes", "检测框", True),
+    ]
+    for gpkg, layer, label, is_boxes in specs:
+        if not gpkg or not os.path.isfile(gpkg):
+            continue
+        name = f"{job_id} 实时{label}"
+        existing = [l for l in project.mapLayers().values()
+                    if l.name() == name and isinstance(l, QgsVectorLayer)]
+        if existing:
+            lyr = existing[0]
+            lyr.setDataSource(f"{gpkg}|layername={layer}", name, "ogr")
+            lyr.triggerRepaint()
+            try:
+                lyr.updateExtents()
+            except Exception:                  # noqa: BLE001
+                pass
+        else:
+            lyr = QgsVectorLayer(f"{gpkg}|layername={layer}", name, "ogr")
+            if not lyr.isValid():
+                continue
+            if is_boxes:
+                lyr.setRenderer(_boxes_renderer(lyr))
+            else:
+                lyr.setRenderer(_buildings_renderer())
+            project.addMapLayer(lyr, False)
+            group.addLayer(lyr)
+        count += 1
+    return count
+
+
+def remove_live(project, job_id: str) -> None:
+    """移除实时预览图层与图层组（作业完成、加载最终成果前调用）。"""
+    names = {f"{job_id} 实时检测框", f"{job_id} 实时建筑轮廓"}
+    for lyr in list(project.mapLayers().values()):
+        if lyr.name() in names:
+            try:
+                project.removeMapLayer(lyr.id())
+            except Exception:                  # noqa: BLE001
+                pass
+    try:
+        root = project.layerTreeRoot()
+        group = root.findGroup(f"Vecrot 实时 {job_id}")
+        if group is not None:
+            root.removeChildNode(group)
+    except Exception:                          # noqa: BLE001
+        pass

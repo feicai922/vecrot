@@ -16,6 +16,7 @@ import math
 import os
 import shutil
 import sys
+import threading
 import time
 import traceback
 from dataclasses import asdict
@@ -50,16 +51,20 @@ class FatalJobError(RuntimeError):
 
 class Coordinator:
     def __init__(self, spec: JobSpec, manifest: dict, work_root: str,
-                 emitter: EventEmitter | None = None):
+                 emitter: EventEmitter | None = None, worker_session=None):
         self.spec = spec
         self.manifest = manifest
         self.job_id = spec.job_id
+        self.work_root = work_root
         self.work_dir = os.path.join(work_root, "jobs", self.job_id)
         self.emitter = emitter or EventEmitter(spec.job_id)
         self.ledger = open_ledger(work_root)
         self._cancel_flag = threading_flag()
         self._children: list[WorkerProcess] = []
         self._seen_seqs: dict[str, set] = {}
+        #: 常驻 worker 会话（service 传入 = 复用预加载模型；None = 按需自建）
+        self.session = worker_session
+        self._owns_session = False
         #: 检测 worker 上报的场景分类统计（无 scene_head 时为空）
         self._scene_stats: dict = {}
         self.started = time.time()
@@ -71,6 +76,11 @@ class Coordinator:
     def request_cancel(self) -> None:
         """异步请求取消：设置标志，worker 在批次边界退出。"""
         self._cancel_flag.set()
+        if self.session is not None:
+            try:
+                self.session.cancel_current()
+            except Exception:                      # noqa: BLE001
+                pass
 
     def _check_cancel(self) -> None:
         if self._cancel_flag.is_set():
@@ -99,20 +109,46 @@ class Coordinator:
             self._prepare(ctx)
             self._stage_end("PREPARING")
 
-            self._set_state(JobState.DETECTING, "DETECTING")
-            self._stage_start("DETECTING")
-            self._detect(ctx)
-            self._stage_end("DETECTING")
+            streaming = (self.session is not None
+                         or self.spec.inference.mode == "pipelined")
+            if streaming:
+                if self.session is None:
+                    from .session import SessionError, WorkerSession
 
-            self._set_state(JobState.DEDUPLICATING, "DEDUPLICATING")
-            self._stage_start("DEDUPLICATING")
-            dets = self._dedup(ctx)
-            self._stage_end("DEDUPLICATING")
+                    self.session = WorkerSession(self.manifest, self.work_root,
+                                                 emitter=self.emitter)
+                    self._owns_session = True
+                    try:
+                        self.session.prepare(self.spec.inference)
+                    except SessionError as exc:
+                        raise FatalJobError(exc.code, exc.message) from exc
+                self._set_state(JobState.DETECTING, "DETECTING")
+                self._stage_start("DETECTING")
+                dets = self._stream_detect_vectorize(ctx)
+                self._stage_end("DETECTING", dict(self.report.get("detection") or {}))
 
-            self._set_state(JobState.VECTORIZING, "VECTORIZING")
-            self._stage_start("VECTORIZING")
-            self._vectorize(ctx, dets)
-            self._stage_end("VECTORIZING")
+                self._set_state(JobState.DEDUPLICATING, "DEDUPLICATING")
+                self._stage_start("DEDUPLICATING")
+                self._stage_end("DEDUPLICATING", dict(self.report.get("dedup") or {}))
+
+                self._set_state(JobState.VECTORIZING, "VECTORIZING")
+                self._stage_start("VECTORIZING")
+                self._stage_end("VECTORIZING", dict(self.report.get("vectorization") or {}))
+            else:
+                self._set_state(JobState.DETECTING, "DETECTING")
+                self._stage_start("DETECTING")
+                self._detect(ctx)
+                self._stage_end("DETECTING")
+
+                self._set_state(JobState.DEDUPLICATING, "DEDUPLICATING")
+                self._stage_start("DEDUPLICATING")
+                dets = self._dedup(ctx)
+                self._stage_end("DEDUPLICATING")
+
+                self._set_state(JobState.VECTORIZING, "VECTORIZING")
+                self._stage_start("VECTORIZING")
+                self._vectorize(ctx, dets)
+                self._stage_end("VECTORIZING")
 
             self._set_state(JobState.EXPORTING, "EXPORTING")
             self._stage_start("EXPORTING")
@@ -133,6 +169,11 @@ class Coordinator:
             self._handle_failure("INTERNAL_ERROR", f"{type(exc).__name__}: {exc}")
             return EXIT_CODES["failed"]
         finally:
+            if self._owns_session and self.session is not None:
+                try:
+                    self.session.close()
+                except Exception:                  # noqa: BLE001
+                    pass
             self._reap_children()
             self.ledger.close()
 
@@ -470,6 +511,11 @@ class Coordinator:
         crops_dir = os.path.join(self.work_dir, "crops")
         os.makedirs(crops_dir, exist_ok=True)
         tasks = []
+        # 同瓦片其它框 → 邻居先验（LeJEPA NGP 用；其它后端忽略这个字段）
+        rboxes_by_window: dict[int, list[list[float]]] = {}
+        for d in dets:
+            rboxes_by_window.setdefault(int(d["source_window"]), []).append(
+                [float(v) for v in d["rbox"]])
         import rasterio
 
         with rasterio.open(info.path) as src:
@@ -513,6 +559,8 @@ class Coordinator:
                         "obj_box_in_crop": list(tf.obj_box_in_crop()),
                         "crop_box_in_crop": list(tf.crop_box_in_crop()),
                         "transform": tf.to_dict(),
+                        "neighbor_rboxes": _neighbor_rboxes(rboxes_by_window,
+                                                            d["source_window"], rbox),
                     },
                 })
                 ctx.setdefault("transforms", {})[d["det_id"]] = tf
@@ -564,25 +612,432 @@ class Coordinator:
                                   f"/ 空 {counts['empty']} / 失败 {counts['error']}",
                           extra={"counts": counts})
 
-    # ---- EXPORTING
-    def _export(self, ctx: dict) -> dict:
-        self._check_cancel()
+    # ---- pipelined：常驻 worker 流式（检测一块 → 立刻送轮廓 → 实时写回 QGIS）
+    def _parse_window_detections(self, rec: dict, win: dict, ctx: dict):
+        """检测结果记录 → (过阈值后的 Detection 列表, 原始候选数)。"""
+        p = self.spec
+        info: rgeo.RasterInfo = ctx["info"]
+        raw = rec.get("detections") or []
+        out: list[bgeo.Detection] = []
+        for d in raw:
+            r = d.get("rbox_xywha_rad")
+            if not r or len(r) != 5:
+                continue
+            score = float(d.get("score", 0.0))
+            if score < p.inference.score_threshold:
+                continue
+            cx = float(r[0]) + int(win["xoff"])
+            cy = float(r[1]) + int(win["yoff"])
+            edge = self._is_edge_truncated(cx, cy, float(r[2]), float(r[3]),
+                                           float(r[4]), ctx["window"], info)
+            out.append(bgeo.Detection(window_id=int(win["window_id"]), score=score,
+                                      rbox=(cx, cy, float(r[2]), float(r[3]),
+                                            float(r[4])),
+                                      edge_truncated=edge))
+        return out, len(raw)
+
+    def _make_crop_task(self, ctx: dict, src, rbox, ckey: str,
+                        neighbor_rboxes: list, crops_dir: str):
+        """单个检测框 → 裁剪任务（与 _vectorize 同一套几何与坐标约定）。"""
+        p = self.spec
+        info: rgeo.RasterInfo = ctx["info"]
+        tf = cgeo.plan_crop(rbox, p.inference.crop_expand)
+        if tf is None:
+            return None, None
+        half_w, half_h = tf.crop_w / 2, tf.crop_h / 2
+        x0 = int(math.floor(tf.cx - half_w))
+        y0 = int(math.floor(tf.cy - half_h))
+        x1 = int(math.ceil(tf.cx + half_w))
+        y1 = int(math.ceil(tf.cy + half_h))
+        rx0, ry0 = max(x0, 0), max(y0, 0)
+        rx1, ry1 = min(x1, info.width), min(y1, info.height)
+        if rx1 <= rx0 or ry1 <= ry0:
+            return None, None
+        w = tgeo.PixelWindow(rx0, ry0, rx1 - rx0, ry1 - ry0)
+        rgb, _valid = rgeo.read_rgb_window(src, w, p.bands_rgb, ctx["stretch"],
+                                           ctx["is_8bit"])
+        left_pad, top_pad = rx0 - x0, ry0 - y0
+        right_pad, bottom_pad = x1 - rx1, y1 - ry1
+        if left_pad or top_pad or right_pad or bottom_pad:
+            rgb = np.pad(rgb, ((top_pad, bottom_pad), (left_pad, right_pad), (0, 0)),
+                         mode="constant", constant_values=0)
+        local_tf = cgeo.offset_transform(tf, x0, y0)
+        cropped = cgeo.crop_rotated(rgb, local_tf)
+        crop_path = os.path.join(crops_dir, f"{ckey}.npy")
+        np.save(crop_path, cropped)
+        task = {"det_id": ckey, "crop_image": crop_path, "crop_meta": {
+            "obj_box_in_crop": list(tf.obj_box_in_crop()),
+            "crop_box_in_crop": list(tf.crop_box_in_crop()),
+            "transform": tf.to_dict(),
+            "neighbor_rboxes": [[float(v) for v in b] for b in neighbor_rboxes],
+        }}
+        return task, tf
+
+    def _stream_live_export(self, ctx, kept_keys, cand_by_key, results, transforms,
+                            live_dir, state) -> None:
+        """把当前进度写成一份实时 GPKG 并通知插件（preview_ready 事件）。"""
+        if not kept_keys:
+            return
+        live_dets = []
+        polys = {}
+        tfs = {}
+        for ck in list(kept_keys):
+            d = cand_by_key.get(ck)
+            if d is None:
+                continue
+            res = results.get(ck) or {}
+            status = res.get("status") or "pending"
+            live_dets.append({
+                "det_id": ck, "det_score": float(d.score),
+                "rbox": [float(v) for v in d.rbox],
+                "source_window": int(d.window_id),
+                "edge_truncated": bool(d.edge_truncated),
+                "vector_status": status,
+            })
+            tf = transforms.get(ck)
+            if tf is not None:
+                tfs[ck] = tf
+            if status == "ok" and res.get("polygon_crop_px"):
+                polys[ck] = res
+        try:
+            box_rows, building_rows, _drop, _n = self._build_export_rows(
+                ctx, live_dets, polys, tfs, update_ledger=False)
+        except Exception as exc:                   # noqa: BLE001
+            self.emitter.emit("warning", stage="VECTORIZING",
+                              message=f"实时预览组装失败：{type(exc).__name__}: {exc}")
+            return
+        state["seq"] += 1
+        seq = state["seq"]
+        bp = os.path.join(live_dir, f"live_{seq:04d}_boxes.gpkg")
+        lp = os.path.join(live_dir, f"live_{seq:04d}_buildings.gpkg")
+        try:
+            out = exporter.export_live(self.job_id, box_rows, building_rows,
+                                       ctx["out_crs"], bp, lp, self.report)
+        except Exception as exc:                   # noqa: BLE001
+            self.emitter.emit("warning", stage="VECTORIZING",
+                              message=f"实时预览写出失败：{type(exc).__name__}: {exc}")
+            return
+        state["files"].append((bp, lp))
+        while len(state["files"]) > 3:             # 只留最近 3 组实时快照
+            old_b, old_l = state["files"].pop(0)
+            for f in (old_b, old_l):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+        self.emitter.emit("preview_ready", stage="VECTORIZING",
+                          done=len(live_dets), total=len(live_dets),
+                          message=f"实时预览：框 {out['boxes']} / 建筑 {out['buildings']}",
+                          extra={"live": {"boxes_gpkg": bp, "buildings_gpkg": lp,
+                                          "boxes": out["boxes"],
+                                          "buildings": out["buildings"],
+                                          "seq": seq},
+                                 "counts": {"boxes": out["boxes"],
+                                            "buildings": out["buildings"]}})
+
+    def _stream_detect_vectorize(self, ctx: dict) -> list[dict]:
+        """流水线主循环：检测一个窗口 → 立刻裁剪送轮廓 → 实时写出预览。"""
+        import queue as _queue
+        import rasterio
+        from .session import SessionError
+
+        p = self.spec
+        info: rgeo.RasterInfo = ctx["info"]
+        windows = ctx["window_records"]
+        total_windows = len(windows)
+        staging = os.path.join(self.work_dir, "windows")
+        os.makedirs(staging, exist_ok=True)
+        crops_dir = os.path.join(self.work_dir, "crops")
+        os.makedirs(crops_dir, exist_ok=True)
+        live_dir = os.path.join(self.work_dir, "live")
+        os.makedirs(live_dir, exist_ok=True)
+
+        all_candidates: list = []
+        cand_by_key: dict = {}
+        results: dict = {}
+        transforms: dict = {}
+        kept_keys: list[str] = []
+        lock = threading.Lock()
+        deduper = bgeo.StreamingDeduper(
+            iou_threshold=p.inference.det_dedup_iou, prefer_edge_complete=True)
+        win_counts = {"candidates": 0, "windows_ok": 0, "windows_error": 0}
+        window_rboxes: dict[int, list] = {}
+        task_q: "_queue.Queue" = _queue.Queue()
+        vec_errors: list = []
+        live_state = {"seq": 0, "last_t": 0.0, "files": [], "dirty": False}
+
+        def _vector_loop() -> None:
+            try:
+                while True:
+                    item = task_q.get()
+                    if item is None:
+                        return
+                    if self._cancel_flag.is_set():
+                        return
+                    try:
+                        res = self.session.vectorize(
+                            item, vector_batch=p.inference.vector_batch)
+                    except SessionError as exc:
+                        vec_errors.append(exc)
+                        return
+                    except Exception as exc:       # noqa: BLE001
+                        vec_errors.append(exc)
+                        return
+                    with lock:
+                        for m in res:
+                            ck = m.get("det_id")
+                            if ck:
+                                results[ck] = m
+                        live_state["dirty"] = True
+                        n_res = len(results)
+                        kept_n = len(kept_keys)
+                    self.emitter.emit("progress", stage="VECTORIZING",
+                                      done=n_res, total=None,
+                                      message=f"已出轮廓 {n_res}（框 {kept_n}）",
+                                      extra={"results": n_res})
+                    now = time.time()
+                    if now - live_state["last_t"] >= 0.5:
+                        with lock:
+                            if not live_state["dirty"]:
+                                continue
+                            live_state["dirty"] = False
+                            live_state["last_t"] = now
+                            snap_kept = list(kept_keys)
+                            snap_results = dict(results)
+                            snap_tf = dict(transforms)
+                            snap_cand = dict(cand_by_key)
+                        self._stream_live_export(ctx, snap_kept, snap_cand,
+                                                 snap_results, snap_tf,
+                                                 live_dir, live_state)
+            except Exception as exc:               # noqa: BLE001
+                vec_errors.append(exc)
+
+        vec_thread = threading.Thread(target=_vector_loop, daemon=True)
+        vec_thread.start()
+
+        try:
+            with rasterio.open(info.path) as src:
+                for rec in windows:
+                    if self._cancel_flag.is_set():
+                        raise JobCancelled(CANCELLED_EXC)
+                    wid = int(rec["window_id"])
+                    w = tgeo.PixelWindow(rec["xoff"], rec["yoff"],
+                                         rec["width"], rec["height"])
+                    rgb, _valid = rgeo.read_rgb_window(
+                        src, w, p.bands_rgb, ctx["stretch"], ctx["is_8bit"])
+                    pad = rec["pad"]
+                    if pad["right"] or pad["bottom"]:
+                        rgb = np.pad(rgb, ((0, pad["bottom"]), (0, pad["right"]), (0, 0)),
+                                     mode="constant", constant_values=0)
+                    npy_path = os.path.join(staging, f"w{wid:06d}.npy")
+                    np.save(npy_path, rgb)
+                    win_input = {"window_id": wid, "image": npy_path,
+                                 "width": int(rgb.shape[1]),
+                                 "height": int(rgb.shape[0]),
+                                 "xoff": rec["xoff"], "yoff": rec["yoff"]}
+                    try:
+                        res = self.session.detect_window(win_input)
+                    except SessionError as exc:
+                        if exc.code == "CANCELLED":
+                            raise JobCancelled(CANCELLED_EXC) from exc
+                        res = {"window_id": wid, "status": "error",
+                               "error": str(exc), "detections": []}
+                    if res.get("status") != "ok":
+                        win_counts["windows_error"] += 1
+                        self.ledger.set_window_state(
+                            self.job_id, wid, "error",
+                            error=str(res.get("error", ""))[:500])
+                        self.emitter.emit("warning", stage="DETECTING",
+                                          message=f"窗口 {wid} 检测失败：{res.get('error')}")
+                        continue
+                    win_counts["windows_ok"] += 1
+                    win_meta = {"window_id": wid, "xoff": rec["xoff"], "yoff": rec["yoff"]}
+                    dets_w, raw_n = self._parse_window_detections(res, win_meta, ctx)
+                    win_counts["candidates"] += raw_n
+                    self.ledger.set_window_state(
+                        self.job_id, wid, "ok",
+                        n_candidates=len(res.get("detections") or []))
+                    with lock:
+                        for i, d in enumerate(dets_w):
+                            ck = f"w{wid:06d}_{i:05d}"
+                            d.extra["ckey"] = ck
+                            d.extra["cidx"] = len(all_candidates)
+                            all_candidates.append(d)
+                            cand_by_key[ck] = d
+                    window_rboxes[wid] = [[float(v) for v in x.rbox] for x in dets_w]
+
+                    accepted_window = []
+                    if dets_w:
+                        sub = bgeo.dedup_detections(
+                            dets_w, iou_threshold=p.inference.det_dedup_iou,
+                            prefer_edge_complete=True)
+                        with lock:
+                            for d in sub.kept:
+                                info_d = deduper.add(d)
+                                if not info_d["accepted"]:
+                                    continue
+                                for old_det in info_d.get("replaced_dets") or []:
+                                    ock = (old_det.extra or {}).get("ckey")
+                                    if ock in kept_keys:
+                                        kept_keys.remove(ock)
+                                kept_keys.append(d.extra["ckey"])
+                                accepted_window.append(d)
+
+                    tasks = []
+                    for d in accepted_window:
+                        ck = d.extra["ckey"]
+                        try:
+                            task, tf = self._make_crop_task(
+                                ctx, src, d.rbox, ck, window_rboxes[wid], crops_dir)
+                        except Exception as exc:   # noqa: BLE001 - 单框裁剪失败不拖垮作业
+                            self.emitter.emit("warning", stage="VECTORIZING",
+                                              message=f"框 {ck} 裁剪失败：{exc}")
+                            continue
+                        if task is None:
+                            continue
+                        with lock:
+                            transforms[ck] = tf
+                        tasks.append(task)
+                    if tasks:
+                        task_q.put(tasks)
+                    with lock:
+                        kept_n = len(kept_keys)
+                    self.emitter.emit(
+                        "progress", stage="DETECTING",
+                        done=win_counts["windows_ok"] + win_counts["windows_error"],
+                        total=total_windows,
+                        message=f"检测 {win_counts['windows_ok']}/{total_windows} 块 · "
+                                f"候选 {win_counts['candidates']} · 已送轮廓 {kept_n}",
+                        extra={"candidates": win_counts["candidates"]})
+        finally:
+            task_q.put(None)
+            vec_thread.join(timeout=3600)
+            if vec_thread.is_alive():
+                self.session.cancel_current()
+                vec_thread.join(timeout=30)
+        if self._cancel_flag.is_set():
+            raise JobCancelled(CANCELLED_EXC)
+        if vec_errors:
+            exc = vec_errors[0]
+            if isinstance(exc, SessionError) and exc.code == "CANCELLED":
+                raise JobCancelled(CANCELLED_EXC)
+            if isinstance(exc, SessionError):
+                raise FatalJobError(exc.code, exc.message) from exc
+            raise exc
+
+        # ---- 全量定稿：权威去重（与 sequential 完全同一规则）并补齐边角漏算
+        auth = bgeo.dedup_detections(all_candidates,
+                                     iou_threshold=p.inference.det_dedup_iou,
+                                     prefer_edge_complete=True)
+        auth_kept = auth.kept
+        missing = [d for d in auth_kept if d.extra.get("ckey") not in results]
+        if missing:
+            tasks = []
+            with rasterio.open(info.path) as src:
+                for d in missing:
+                    ck = d.extra.get("ckey")
+                    if not ck:
+                        continue
+                    wid = int(d.window_id)
+                    try:
+                        task, tf = self._make_crop_task(
+                            ctx, src, d.rbox, ck,
+                            window_rboxes.get(wid, []), crops_dir)
+                    except Exception:              # noqa: BLE001
+                        continue
+                    if task is None:
+                        continue
+                    with lock:
+                        transforms[ck] = tf
+                    tasks.append(task)
+            if tasks:
+                try:
+                    res = self.session.vectorize(
+                        tasks, vector_batch=p.inference.vector_batch)
+                except SessionError as exc:
+                    if exc.code == "CANCELLED":
+                        raise JobCancelled(CANCELLED_EXC) from exc
+                    raise FatalJobError(exc.code, exc.message) from exc
+                for m in res:
+                    ck = m.get("det_id")
+                    if ck:
+                        results[ck] = m
+
+        # ---- 组装最终结果（det_id 与 sequential 同规则：按全局排序分配）
+        final_dets = bgeo.assign_det_ids(auth_kept)
+        ctx["polygons"] = {}
+        ctx["transforms"] = {}
+        status_counts = {"ok": 0, "abstained": 0, "empty": 0, "error": 0, "skipped": 0}
+        self.ledger.add_detections(self.job_id, final_dets)
+        requested = 0
+        for det, d in zip(final_dets, auth_kept):
+            ck = d.extra.get("ckey")
+            tf = transforms.get(ck)
+            res = results.get(ck)
+            if tf is not None:
+                ctx["transforms"][det["det_id"]] = tf
+                requested += 1
+            if res is None:
+                status = "skipped"
+                self.ledger.set_det_status(self.job_id, det["det_id"], status,
+                                           reasons="crop_or_result_missing")
+            else:
+                status = res.get("status") or "error"
+                if status not in status_counts:
+                    status = "error"
+                if status == "ok" and res.get("polygon_crop_px"):
+                    ctx["polygons"][det["det_id"]] = res
+                self.ledger.set_det_status(self.job_id, det["det_id"], status,
+                                           reasons=str(res.get("reason") or "")[:300],
+                                           elapsed_s=res.get("elapsed_s"))
+            status_counts[status] = status_counts.get(status, 0) + 1
+
+        kept_ids = [d["det_id"] for d in final_dets]
+        sup_rows = []
+        for det_obj, kept_idx in auth.suppressed:
+            sup_rows.append((f"s{det_obj.extra.get('cidx', 0):06d}",
+                             kept_ids[kept_idx],
+                             bgeo.rbox_iou(det_obj.rbox, auth_kept[kept_idx].rbox)))
+        self.ledger.add_suppressions(self.job_id, sup_rows)
+
+        self.report["detection"] = dict(win_counts)
+        if self.session is not None:
+            self.report["detector"] = dict(getattr(self.session, "detector_info", {}) or {})
+            self.report["vectorizer"] = dict(getattr(self.session, "vector_info", {}) or {})
+        self.report["dedup"] = {
+            "candidates_in": len(all_candidates),
+            "kept": len(final_dets),
+            "suppressed": len(auth.suppressed),
+            "iou_threshold": p.inference.det_dedup_iou,
+        }
+        self.report["vectorization"] = {
+            "requested": requested,
+            "ok": status_counts["ok"],
+            "abstained": status_counts["abstained"],
+            "empty": status_counts["empty"],
+            "error": status_counts["error"],
+            "skipped": max(len(final_dets) - requested, 0),
+        }
+        return final_dets
+
+    # ---- 行构造（最终导出与实时预览共用）
+    def _build_export_rows(self, ctx: dict, dets: list[dict], polygons: dict,
+                           transforms: dict, update_ledger: bool = True):
+        """把 dets + 轮廓 + 变换转成导出用行记录（含 AOI 过滤与 CRS 换算）。
+
+        返回 ``(box_rows, building_rows, dropped_outside_aoi, polygons_in_aoi)``。
+        ``update_ledger=True`` 时把 AOI 外被丢弃的 det 状态写回台账，并做轮廓
+        质检诊断（最终导出用）；实时预览传 False，避免重复记诊断或改写状态。
+        """
         info: rgeo.RasterInfo = ctx["info"]
         p = self.spec
         src_crs = ctx["src_crs"]
         out_crs = ctx["out_crs"]
         gt = info.transform
-        polygons: dict = ctx.get("polygons") or {}
-        transforms: dict = ctx.get("transforms") or {}
-        # AOI 必须先转成**源像素**几何，才能与模型输出（源像素坐标）求交；
-        # 直接拿地理坐标 AOI 与像素几何相交会永远为空，从而静默丢光所有建筑。
         aoi_geom_geo = ctx["aoi_geom"]
         aoi_geom_px = _geo_geometry_to_pixels(aoi_geom_geo, gt)
-
-        dets = self.ledger.detections(self.job_id)
         box_rows = []
         building_rows = []
-        # 被 AOI 策略排除的检测（框与轮廓都不写出，保持两图层一致）
         dropped_outside_aoi = 0
         polygons_in_aoi = 0
         for d in dets:
@@ -596,18 +1051,15 @@ class Coordinator:
             geom_status = ""
             clipped = False
 
-            # 检测框与轮廓必须走**同一套** AOI 判定。
-            # 之前只过滤轮廓、框全量输出，导致 boxes 比 buildings 多出一批
-            # AOI 外的检测（实测 143 框 / 56 轮廓），看起来像"轮廓没显示"。
-            # 检测窗口按 tile_size 铺，必然覆盖到 AOI 之外，这些结果不属于本次作业。
             if p.output.aoi_policy == "intersect_keep_complete":
                 from shapely.geometry import Polygon as _Poly
                 box_poly = _Poly([(float(x), float(y)) for x, y in corners_src])
                 if not box_poly.intersects(aoi_geom_px):
                     dropped_outside_aoi += 1
-                    self.ledger.set_det_status(self.job_id, det_id, "outside_aoi",
-                                               reasons="box_outside_aoi",
-                                               elapsed_s=d.get("elapsed_s"))
+                    if update_ledger:
+                        self.ledger.set_det_status(self.job_id, det_id, "outside_aoi",
+                                                   reasons="box_outside_aoi",
+                                                   elapsed_s=d.get("elapsed_s"))
                     continue
 
             if poly_rec is not None:
@@ -621,6 +1073,18 @@ class Coordinator:
                     chk = quality.check_polygon(src_pts)
                     geom_status = chk.status
                     reasons = list(chk.reasons)
+
+                    if update_ledger and chk.geometry is not None:
+                        try:
+                            diag = quality.diagnose_against_box(chk.geometry,
+                                                                corners_src)
+                        except Exception:              # noqa: BLE001
+                            diag = None
+                        if diag:
+                            self.report.setdefault("polygon_diagnostics", []).append(
+                                {"det_id": det_id, "det_score": d.get("det_score"),
+                                 **diag})
+
                     if chk.geometry is not None:
                         geom = chk.geometry
                         if p.output.aoi_policy == "intersect_keep_complete":
@@ -637,7 +1101,6 @@ class Coordinator:
                                 geom = clipped_geom
                         valid_poly = geom
 
-            # 坐标换算：源像素（A 约定）→ 可选输出 CRS 的地理坐标
             if valid_poly is not None:
                 from shapely.ops import transform as shp_transform
 
@@ -650,11 +1113,8 @@ class Coordinator:
             else:
                 geom_out = None
 
-            # 框：始终输出（轮廓失败也保留，§9.3）
             box_corners = cgeo.source_px_to_geo(corners_src, gt)
             if out_crs != src_crs:
-                from pyproj import Transformer
-
                 tr = _cached_transformer(src_crs, out_crs)
                 xs, ys = tr.transform([c[0] for c in box_corners],
                                       [c[1] for c in box_corners])
@@ -671,8 +1131,6 @@ class Coordinator:
 
             if geom_out is not None:
                 polygons_in_aoi += 1
-                # 面积用**像素面积 × 每像素面积**，不用输出 CRS 里的几何面积：
-                # 输出 CRS 可能是经纬度，取面积会得到平方度。
                 area_px = float(valid_poly.area)
                 building_rows.append({
                     "det_id": det_id, "det_score": d["det_score"],
@@ -681,6 +1139,21 @@ class Coordinator:
                     "area_px": area_px,
                     "geom": geom_out, "reasons": reasons,
                 })
+
+        return box_rows, building_rows, dropped_outside_aoi, polygons_in_aoi
+
+    # ---- EXPORTING
+    def _export(self, ctx: dict) -> dict:
+        self._check_cancel()
+        info: rgeo.RasterInfo = ctx["info"]
+        p = self.spec
+        src_crs = ctx["src_crs"]
+        out_crs = ctx["out_crs"]
+        polygons: dict = ctx.get("polygons") or {}
+        transforms: dict = ctx.get("transforms") or {}
+        dets = self.ledger.detections(self.job_id)
+        box_rows, building_rows, dropped_outside_aoi, polygons_in_aoi = \
+            self._build_export_rows(ctx, dets, polygons, transforms)
 
         # 计数守恒校验（§9.4）
         status_counts = self.ledger.det_status_counts(self.job_id)
@@ -707,6 +1180,27 @@ class Coordinator:
             },
             "completed_at_utc": exporter.utc_now_iso(),
         })
+        # 轮廓质量汇总：把「菱形/盖不住建筑」这类问题量化成比例，
+        # 逐条明细留在 polygon_diagnostics 里。
+        diags = self.report.get("polygon_diagnostics") or []
+        if diags:
+            covs = [x["coverage"] for x in diags if x.get("coverage") is not None]
+            ious = [x["iou"] for x in diags if x.get("iou") is not None]
+            flagged = [x for x in diags if x.get("flags")]
+            self.report["polygon_quality"] = {
+                "evaluated": len(diags),
+                "flagged": len(flagged),
+                "low_coverage": sum(1 for x in diags if "low_coverage" in x["flags"]),
+                "concave": sum(1 for x in diags if "concave" in x["flags"]),
+                "spill_outside_box": sum(
+                    1 for x in diags if "spill_outside_box" in x["flags"]),
+                "mean_coverage": round(sum(covs) / len(covs), 4) if covs else None,
+                "min_coverage": round(min(covs), 4) if covs else None,
+                "mean_iou": round(sum(ious) / len(ious), 4) if ious else None,
+                "thresholds": {"low_coverage": quality.LOW_COVERAGE_WARN,
+                               "high_spill": quality.HIGH_SPILL_WARN},
+                "note": "诊断用，不影响输出几何；coverage<阈值 表示轮廓盖不住检测框",
+            }
         self.report["elapsed_s"] = round(time.time() - self.started, 3)
         self.report["stages"] = self._stage_metrics()
         # 记录**实际生效**的 profile（job.json 未指定时由 deployment manifest 决定），
@@ -818,31 +1312,7 @@ class Coordinator:
     # ---------------------------------------------------------- worker 调度
 
     def _env_role_for(self, role: str, request: dict) -> str:
-        """某些后端需要不同的解释器。
-
-        RT-DETR 是 HF Transformers 模型，需要 transformers + RTDetr API；
-        而 mmdet/mmrotate 系需要 mmcv-full，两者不能装在同一环境
-        （本机实测：detector 环境没有 transformers，vector 环境有但没 mmcv）。
-        因此按 worker 的后端 profile 覆盖环境。
-        """
-        if role == "detector":
-            profile = (request.get("profile") or "").strip()
-            # profile → 需要专用解释器的环境角色
-            need = {"rtdetr_hf": "detector_hf",
-                    "rio_detr": "detector_rio"}.get(profile)
-            if need:
-                override = (self.manifest.get("environments") or {}).get(need) or {}
-                if override.get("python"):
-                    return need
-                # 没配这个环境时退回默认 detector 环境：那里 torch/依赖版本完全不同，
-                # 后端会自己报 DETECTOR_ENV_INCOMPLETE。这里先留一条日志，
-                # 让「作业失败」能追到这个根因。
-                worker_log(f"profile={profile} 需要 environments.{need}.python，"
-                           "但 manifest 未配置；将退回到默认 detector 环境")
-            elif profile in ("strip_s_gzda", "strip_rcnn", "mmrotate_obb",
-                             "mmdet_hbb", "jsonl", "null", ""):
-                pass        # 用默认 detector 环境（mmcv 系 / 无需模型）
-        return role
+        return env_role_for(self.manifest, role, request)
 
     def _run_worker(self, role: str, request: dict, out_path: str, stage: str) -> None:
         """按 manifest 启动外部 worker，转发它的事件，校验退出码。"""
@@ -969,120 +1439,119 @@ class Coordinator:
     # ---------------------------------------------------------- 参数
 
     def _detector_options(self) -> dict:
-        """检测配置。
-
-        profile 解析顺序：job.json 显式指定 > manifest 默认。
-        阈值类参数的优先级：job.json 的 ``detector_options``（来自模型文件夹的
-        model.json）> manifest 的 ``models.detector`` > 后端内置默认。
-        model.json 更具体，所以它压过 manifest —— manifest 只是"没选模型时"的兜底。
-        """
-        p = self.spec
-        models = self.manifest.get("models") or {}
-        det = (models.get("detector") or {})
-        profile = p.inference.detector_profile or det.get("profile") or "strip_s_gzda"
-
-        #: 模型文件夹声明的后端参数（已由 jobspec 校验为平铺标量）
-        over = dict(p.inference.detector_options or {})
-        # job.json 顶层的 scene_threshold 是"显式指定"，优先级高于模型文件夹里的默认值
-        if p.inference.scene_threshold is not None:
-            over["scene_threshold"] = p.inference.scene_threshold
-
-        def pick(key: str, backend_default, cast=None):
-            """job.json 的 detector_options > manifest > 后端默认。"""
-            if key in over:
-                value = over[key]
-            elif key in det:
-                value = det[key]
-            else:
-                return backend_default
-            return cast(value) if cast else value
-
-        base = {
-            "detections_jsonl": self._resolve(models.get("detections_jsonl")),
-            "device": f"cuda:{p.inference.gpu_index}",
-        }
-
-        if profile in ("strip_s_gzda", "strip_rcnn", "mmrotate_obb"):
-            base.update({
-                "score_thr": pick("score_thr", 0.05, float),
-                "nms_iou": pick("nms_iou", 0.3, float),
-                "max_per_img": pick("max_per_img", 2000, int),
-                # job.json 里显式给的路径优先于 manifest（模型文件夹选中的组合）
-                "strip_rcnn_repo": (p.inference.detector_repo
-                                    or self._resolve(det.get("repo"))),
-                "detector_weights": p.inference.detector_weights
-                or self._resolve(det.get("weights")),
-                "detector_config": p.inference.detector_config
-                or self._resolve(det.get("config")),
-                # 场景分类阈值：只有带 scene_head 的模型生效
-                "scene_threshold": pick("scene_threshold", 0.5, float),
-                "derived_dir": os.path.join(self.work_dir, "derived"),
-            })
-        elif profile == "mmdet_hbb":
-            base.update({
-                "score_thr": pick("score_thr", 0.05, float),
-                "nms_iou": pick("nms_iou", 0.5, float),
-                "max_per_img": pick("max_per_img", 2000, int),
-                "mmdet_repo": self._resolve(det.get("mmdet_repo")),
-                "detector_weights": p.inference.detector_weights,
-                "detector_config": p.inference.detector_config,
-                "num_classes": p.inference.detector_num_classes,
-                "derived_dir": os.path.join(self.work_dir, "derived"),
-            })
-        elif profile == "rtdetr_hf":
-            # RT-DETR 是「目录即模型」：detector_weights 指向整个模型目录
-            # （含 model.safetensors + config.json + preprocessor_config.json）。
-            # 不需要 .py 配置与 num_classes（从 config.json 的 id2label 读）。
-            base.update({
-                "score_thr": pick("score_thr", 0.3, float),
-                "detector_weights": p.inference.detector_weights
-                or self._resolve(det.get("rtdetr_dir")),
-            })
-        elif profile == "rio_detr":
-            # RiO-DETR / RiO-DETRv2：YAML 配置 + checkpoint，
-            # 用源码树里的 engine.core.YAMLConfig 构建（不是 mmcv 也不是 HF）。
-            base.update({
-                # 注意：不做 NMS，也没有 max_per_img —— 输出条数由配置里的
-                # RTDETRTransformerv2OBB.num_queries / num_top_queries 决定（通常 300）
-                "score_thr": pick("score_thr", 0.4, float),
-                "detector_repo": (p.inference.detector_repo
-                                  or self._resolve(det.get("rio_repo"))),
-                "detector_config": p.inference.detector_config,
-                "detector_weights": p.inference.detector_weights,
-                "num_classes": p.inference.detector_num_classes,
-                "derived_dir": os.path.join(self.work_dir, "derived"),
-            })
-        # 没用到的键留给后端自己解释；这里不校验未知键，
-        # 免得加一个后端参数就要改本文件（jobspec 已保证是平铺标量）
-        for key, value in over.items():
-            base.setdefault(key, value)
-        return {"profile": profile, "options": base}
+        return resolve_detector_options(self.spec.inference, self.manifest,
+                                        self.work_dir)
 
     def _vector_options(self) -> dict:
-        p = self.spec
-        models = self.manifest.get("models") or {}
-        vec = models.get("vectorizer") or {}
-        profile = p.inference.vector_profile or vec.get("profile") or "vecrot"
-        return {"profile": profile, "options": {
-            "vecrot_dir": self._resolve(vec.get("vecrot_dir")),
-            "vector_ckpt": p.inference.vector_ckpt or self._resolve(vec.get("ckpt")),
-            "vector_base": p.inference.vector_base or self._resolve(vec.get("base")),
-            "device": f"cuda:{p.inference.gpu_index}",
-            "vector_batch": p.inference.vector_batch,
-            "max_retries": p.inference.max_retries,
-            "scale_cond": vec.get("scale_cond"),
-        }}
+        return resolve_vector_options(self.spec.inference, self.manifest,
+                                      self.work_dir)
 
     def _resolve(self, path: str | None) -> str | None:
-        if not path:
-            return None
-        if os.path.isabs(path):
-            return path
-        root = self.manifest.get("_root") or ""
-        return os.path.normpath(os.path.join(root, path))
+        return resolve_manifest_path(self.manifest, path)
+
+
+# ------------------------------------------------------------ 选项解析（可复用）
+
+
+def resolve_manifest_path(manifest: dict, path: str | None) -> str | None:
+    """manifest 里的相对路径按仓库根解析成绝对路径。"""
+    if not path:
+        return None
+    if os.path.isabs(path):
+        return path
+    root = manifest.get("_root") or ""
+    return os.path.normpath(os.path.join(root, path))
+
+
+def env_role_for(manifest: dict, role: str, request: dict) -> str:
+    """返回 worker 对应的解释器角色（本分支仅使用 coordinator / detector / vector）。"""
+    return role
+
+
+def resolve_detector_options(inference, manifest: dict, work_dir: str) -> dict:
+    """检测配置（profile 解析顺序：job.json 显式指定 > manifest 默认）。
+
+    阈值类参数的优先级：job.json 的 ``detector_options``（来自模型文件夹的
+    model.json）> manifest 的 ``models.detector`` > 后端内置默认。
+    """
+    models = manifest.get("models") or {}
+    det = models.get("detector") or {}
+    profile = inference.detector_profile or det.get("profile") or "strip_s_gzda"
+
+    over = dict(inference.detector_options or {})
+    if inference.scene_threshold is not None:
+        over["scene_threshold"] = inference.scene_threshold
+
+    def pick(key: str, backend_default, cast=None):
+        if key in over:
+            value = over[key]
+        elif key in det:
+            value = det[key]
+        else:
+            return backend_default
+        return cast(value) if cast else value
+
+    def res(p):
+        return resolve_manifest_path(manifest, p)
+
+    base = {
+        "detections_jsonl": res(models.get("detections_jsonl")),
+        "device": f"cuda:{inference.gpu_index}",
+    }
+
+    if profile in ("strip_s_gzda", "strip_rcnn"):
+        base.update({
+            "score_thr": pick("score_thr", 0.05, float),
+            "nms_iou": pick("nms_iou", 0.3, float),
+            "max_per_img": pick("max_per_img", 2000, int),
+            "strip_rcnn_repo": (inference.detector_repo or res(det.get("repo"))),
+            "detector_weights": inference.detector_weights or res(det.get("weights")),
+            "detector_config": inference.detector_config or res(det.get("config")),
+            "scene_threshold": pick("scene_threshold", 0.5, float),
+            "derived_dir": os.path.join(work_dir, "derived"),
+        })
+    for key, value in over.items():
+        base.setdefault(key, value)
+    return {"profile": profile, "options": base}
+
+
+#: manifest ``models.vectorizer`` 里属于路径的键（需要按仓库根解析）
+_VECTOR_MANIFEST_PATH_KEYS = ("ckpt", "lejepa_dir")
+
+
+def resolve_vector_options(inference, manifest: dict, work_dir: str) -> dict:
+    """轮廓配置（本分支仅保留 LeJEPA J15 + null 测试后端）。"""
+    models = manifest.get("models") or {}
+    vec = models.get("vectorizer") or {}
+    profile = inference.vector_profile or vec.get("profile") or "lejepa"
+    options: dict = {}
+    for key, value in vec.items():
+        if key == "profile" or value is None:
+            continue
+        if key in _VECTOR_MANIFEST_PATH_KEYS and isinstance(value, str):
+            value = resolve_manifest_path(manifest, value)
+        options[key] = value
+    if "ckpt" in options:
+        options["vector_ckpt"] = options.pop("ckpt")
+    if inference.vector_ckpt:
+        options["vector_ckpt"] = inference.vector_ckpt
+    if getattr(inference, "vector_lejepa_dir", None):
+        options["lejepa_dir"] = inference.vector_lejepa_dir
+    options.update({k: v for k, v in (inference.vector_options or {}).items()})
+    options.update({
+        "device": f"cuda:{inference.gpu_index}",
+        "vector_batch": inference.vector_batch,
+        "max_retries": inference.max_retries,
+    })
+    return {"profile": profile, "options": options}
 
 
 # ------------------------------------------------------------ 工具
+
+
+def _neighbor_rboxes(rboxes_by_window: dict, window_id, target_rbox) -> list[list[float]]:
+    """同窗口的全部检测框（含自身）作为邻居候选；后端自己按 IoA 去掉自身/重复框。"""
+    return [[float(v) for v in b] for b in rboxes_by_window.get(int(window_id), [])]
 
 
 def threading_flag():

@@ -69,13 +69,13 @@ def main() -> int:
           "weights": "w.pth", "config": "src:configs/gzda/x.py",
           "detector_options": {"score_thr": 0.05}
         }""", {"w.pth": 16})
-        make_folder(tmp, "rio_b", """{
-          "spec_version": 1, "key": "rio_b", "label": "B",
-          "backend": "rio_detr", "num_classes": 1,
-          "repo": "repo:third_party/RiO-DETRv2",
-          "weights": "last.pth", "config": "c.yml",
-          "detector_options": {"score_thr": 0.4}
-        }""", {"last.pth": 16, "c.yml": 16})
+        make_folder(tmp, "strip_b", """{
+          "spec_version": 1, "key": "strip_b", "label": "B",
+          "backend": "strip_rcnn", "num_classes": 1,
+          "repo": "repo:third_party/Strip-R-CNN",
+          "weights": "best.pth", "config": "cfg.py",
+          "vector": {"profile": "lejepa", "ckpt": "j15", "lejepa_dir": "pretrain"}
+        }""", {"best.pth": 16, "cfg.py": 16})
         os.makedirs(os.path.join(tmp, "no_spec"))
 
         saved_b, saved_p = bp.models_root(), pp.models_root()
@@ -138,19 +138,17 @@ def main() -> int:
     })
     manifest = {"environments": {
         "detector": {"python": "/usr/bin/python3"},
-        "detector_hf": {"python": "/usr/bin/python3"},
-        "detector_rio": {"python": "/usr/bin/python3"},
+        "vector": {"python": "/usr/bin/python3"},
     }}
     # work_root 用临时目录：Coordinator 会在里面建 ledger.sqlite，别污染仓库
     work_root = tempfile.mkdtemp(prefix="vecrot-registry-")
     coord = Coordinator(spec, manifest, work_root)
     for profile, want in (("strip_s_gzda", "detector"),
-                          ("mmrotate_obb", "detector"),
-                          ("mmdet_hbb", "detector"),
-                          ("rtdetr_hf", "detector_hf"),
-                          ("rio_detr", "detector_rio")):
+                          ("strip_rcnn", "detector")):
         got = coord._env_role_for("detector", {"profile": profile})
         check(got == want, f"{profile} → 环境 {got}（期望 {want}）")
+    check(coord._env_role_for("vector", {"profile": "lejepa"}) == "vector",
+          "lejepa → 环境 vector（期望 vector）")
 
     print("\n=== 5. 本机模型文件夹 ===")
     root = mr.resolve_models_root(REPO, None)

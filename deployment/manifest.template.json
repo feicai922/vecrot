@@ -1,59 +1,46 @@
 {
-  "_comment": "通用分发模板；模型路径相对于仓库根。install.py 根据脚本位置生成本机 manifest.json，不要求指定盘符或仓库父目录。",
+  "_comment": "通用分发模板（仅 Strip-R-CNN + LeJEPA J15）。install.py 根据脚本位置生成本机 manifest.json。",
   "schema_version": "1.0",
-  "display_name": "Vecrot 本地部署",
+  "display_name": "Vecrot 本地部署（Strip-R-CNN + LeJEPA J15）",
   "repo_root": "..",
   "models_root": "vecrot/models",
-  "_comment_models_root": "模型包放在哪。默认仓库内 vecrot/models（网盘包解压即用）；想放到别的盘就写绝对路径，D:/vecrot-models。也可用环境变量 VECROT_MODELS_ROOT 覆盖。",
+  "_comment_models_root": "模型包放在哪。默认仓库内 vecrot/models；也可写绝对路径或用环境变量 VECROT_MODELS_ROOT 覆盖。",
   "environments": {
     "coordinator": {
       "python": "",
       "gis_env_dir": "",
-      "_comment": "外部 GIS 环境，不安装 Torch；填写本机解释器或由安装器探测。"
+      "_comment": "外部 GIS 环境（vecrot-geo），不安装 Torch。"
     },
     "detector": {
       "python": "",
       "extra_path": [],
-      "env": {}
+      "env": {},
+      "_comment": "Strip-R-CNN 旋转框检测环境（vecrot-det）。"
     },
     "vector": {
       "python": "",
       "extra_path": [],
-      "env": {}
-    },
-    "detector_hf": {
-      "python": "",
-      "extra_path": [],
       "env": {},
-      "_comment": "RT-DETR 复用 vector 环境。"
-    },
-    "detector_rio": {
-      "python": "",
-      "extra_path": [],
-      "env": {},
-      "_comment": "RiO-DETR / RiO-DETRv2 专用（torch 2.2.2 + timm + cv2/numba/pycocotools），与 detector(mmcv 系) 和 vector(torch 2.4) 都冲突，必须单独一套。"
+      "_comment": "LeJEPA J15 轮廓生成环境（vecrot-vllm）。"
     }
   },
   "models": {
     "detector": {
       "repo": "third_party/Strip-R-CNN",
-      "weights": "vecrot/models/detector_strip_s_scene/best_mAP_iter_37620.pth",
-      "config": "third_party/Strip-R-CNN/configs/gzda/strip_s_gzda_scene.py",
-      "base_config": "configs/strip_rcnn/strip_rcnn_s_fpn_1x_dota_le90.py",
+      "weights": "vecrot/models/strip-r-cnn/best_mAP_epoch_12.pth",
+      "config": "third_party/Strip-R-CNN/configs/allobb/strip_s_allobb_12e_2gpu_gpu5.py",
       "profile": "strip_s_gzda",
       "score_thr": 0.05,
       "nms_iou": 0.3,
       "max_per_img": 2000,
-      "scene_threshold": 0.5,
-      "rio_repo": "third_party/RiO-DETRv2",
-      "_comment_weights": "以下 weights/config 只是「没选模型文件夹时」的兜底默认值；正常路径是面板选 vecrot/models/<文件夹>，由该文件夹的 model.json 决定。"
+      "scene_threshold": 0.5
     },
     "vectorizer": {
-      "vecrot_dir": "vecrot",
-      "ckpt": "vecrot/models/adaptor_sc_055m",
-      "base": "vecrot/models/official_vocab_635",
-      "profile": "vecrot",
-      "scale_cond": null
+      "profile": "lejepa",
+      "ckpt": "vecrot/models/lejepa_j15",
+      "lejepa_dir": "vecrot/models/lejepa_vits16_pretrain",
+      "max_new_tokens": 64,
+      "valid_polygons": true
     },
     "detections_jsonl": null
   },

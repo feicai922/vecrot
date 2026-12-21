@@ -74,7 +74,7 @@ def build_manifest(skip_envs: bool) -> dict:
     models = m.get("models") or {}
     for key in ("detector", "vectorizer"):
         block = models.get(key) or {}
-        for fld in ("repo", "weights", "config", "vecrot_dir", "ckpt", "base",
+        for fld in ("repo", "weights", "config", "ckpt", "lejepa_dir",
                     "detections_jsonl"):
             if block.get(fld):
                 block[fld] = abspath(block[fld])
@@ -96,16 +96,11 @@ def build_manifest(skip_envs: bool) -> dict:
         "coordinator": ("vecrot-geo", "vecrot_coord"),
         "detector": ("vecrot-det", "vecrot_det"),
         "vector": ("vecrot-vllm", "vecrot_vllm", "vecrot-vector"),
-        "detector_hf": ("vecrot-vllm", "vecrot_vllm"),
-        # RiO-DETR：torch 2.2 + timm + cv2/numba/pycocotools，必须单独一套
-        "detector_rio": ("vecrot-rio", "vecrot_rio", "riodetr"),
     }
     ENV_VARS = {
         "coordinator": "VECROT_PY_COORDINATOR",
         "detector": "VECROT_PY_DETECTOR",
         "vector": "VECROT_PY_VECTOR",
-        "detector_hf": "VECROT_PY_VECTOR",
-        "detector_rio": "VECROT_PY_RIO",
     }
 
     def _candidate_pythons(role: str) -> list[str]:
@@ -138,20 +133,11 @@ def build_manifest(skip_envs: bool) -> dict:
 
     mapping = {role: next((p for p in _candidate_pythons(role)
                            if p and os.path.isfile(p)), "")
-               for role in ("coordinator", "detector", "vector", "detector_hf",
-                            "detector_rio")}
+               for role in ("coordinator", "detector", "vector")}
     for role, cfg in (m.get("environments") or {}).items():
         cfg.pop("_note", None)
         p = mapping.get(role, "")
-        if p and os.path.isfile(p):
-            cfg["python"] = p
-        else:
-            cfg["python"] = ""
-        if role == "detector_hf":
-            # RT-DETR 复用 vector 环境
-            vp = os.path.join(ENV_DIR, "vector", "python.exe")
-            if os.path.isfile(vp):
-                cfg["python"] = vp
+        cfg["python"] = p if (p and os.path.isfile(p)) else ""
         cfg["_note"] = ("自动填入；若为空请手工指定 python.exe 绝对路径"
                         if not cfg["python"] else "自动检测")
 

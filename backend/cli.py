@@ -80,6 +80,16 @@ def _start_cancel_watch(path: str | None, coord) -> threading.Event:
     return stop
 
 
+def cmd_serve(args: argparse.Namespace) -> int:
+    """常驻服务：stdin 收 load/run/cancel/quit 命令，stdout 发同一套事件流。"""
+    manifest = _load_manifest(args.manifest)
+    work_root = os.path.abspath(args.work or os.path.join(REPO_ROOT, "work"))
+    from backend.coordinator.service import Service
+
+    svc = Service(manifest, work_root)
+    return svc.run()
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     """只做预检，不启动模型。UI 选完影像即可调用。"""
     sys.path.insert(0, REPO_ROOT)
@@ -114,6 +124,11 @@ def main() -> int:
     p_run.add_argument("--work", default=None)
     p_run.add_argument("--cancel-file", default=None)
     p_run.set_defaults(func=cmd_run)
+
+    p_serve = sub.add_parser("serve", help="常驻服务（先加载模型，之后逐作业执行）")
+    p_serve.add_argument("--manifest", required=True)
+    p_serve.add_argument("--work", default=None)
+    p_serve.set_defaults(func=cmd_serve)
 
     p_insp = sub.add_parser("inspect", help="栅格预检")
     p_insp.add_argument("--raster", required=True)
